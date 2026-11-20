@@ -1,0 +1,18 @@
+# Build output
+build/
+Debug/
+Release/
+
+# CubeMX scratch
+mx.scratch
+
+# IDE config (local only)
+.settings/
+.vscode/
+
+# Generated firmware artifacts
+*.o
+*.elf
+*.bin
+*.hex
+*.map
