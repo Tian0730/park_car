@@ -593,6 +593,9 @@ void mode_key_launch(uint8_t mode, uint8_t slot)
             s_k230_slot_len   = 0;
             s_k230_slot_text[0] = '\0';
             s_mode6_launch_ms = HAL_GetTick();
+            /* 告知 K230 当前是模式6, 随后收集其识别的标志位数字行 */
+            mode_k230_tx("MODE6\r\n");
+            mode_pid_tx("K230 SEND MODE6\r\n");
             mode_pid_tx("MODE6 ARM\r\n");
             break;
     }

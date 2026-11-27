@@ -28,7 +28,7 @@
  *   1 = 正式通信: 启用 USART2 中断接收 + 行解析 + 库位信息下发(main.c 同开关)
  *   0 = 模拟测试: 不收发串口, 靠定时延时自动置位 STOP/GO 标志(接入前调试用)
  * 模拟代码全部保留在 #if !K230_SERIAL_COMM 中, 改回 0 即可切回调试模式。 */
-#define K230_SERIAL_COMM  0
+#define K230_SERIAL_COMM  1
 
 /* 角度环目标 yaw (°): 模式发车时锁定, main.c 主循环角度环取它作目标 */
 extern int32_t g_target_yaw;
