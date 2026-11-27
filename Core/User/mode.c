@@ -7,6 +7,7 @@
 #include "loop_registry.h"
 #include "parking.h"
 #include "key.h"
+#include "rx_ring.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -49,15 +50,24 @@ static uint8_t s_motor_enable = 0;   /* 上电默认关闸, PWM 全部输出 0(�
 #define K230_SIM_STOP_MS   12000U  /* 各模式: 直行后延时, 模拟收到K230停车指令       */
 #endif /* !K230_SERIAL_COMM */
 
-#if K230_SERIAL_COMM   /* ---- K230 串口收发缓冲区(正式通信启用) ---- */
+#if K230_SERIAL_COMM   /* ---- K230 串口接收: 中断入环, 主循环组帧(修 U04/U05) ---- */
 
-#define K230_RX_BUF_MAX  64U
-#define K230_STOP_KW     "STOP"     /* K230 停车指令关键字(按实际协议修改) */
-#define K230_GO_KW       "GO"       /* K230 发车指令关键字(模式5等待发车)   */
+#define K230_LINE_MAX    96U     /* 单行最大正文长度(含结尾 NUL) */
+#define K230_STOP_KW     "STOP"  /* K230 停车指令关键字(按实际协议修改) */
+#define K230_GO_KW       "GO"    /* K230 发车指令关键字(模式5等待发车)   */
 
-static uint8_t  s_k230_rx_buf[K230_RX_BUF_MAX];
-static uint8_t  s_k230_rx_len      = 0;
-static volatile uint8_t s_k230_line_ready = 0;  /* 1: 已攒完一行待主循环解析 */
+/* 静态初始化: 在 mode_init() 之前就可能收到字节(main.c 先开了 USART2 接收),
+ * 所以环必须在第一次中断之前就是有效状态。 */
+static uint8_t   s_k230_ring_buf[512];   /* ISR 写入, 主循环读出 */
+static rx_ring_t s_k230_ring =
+{
+    s_k230_ring_buf, (uint16_t)sizeof(s_k230_ring_buf), 0U, 0U, 0U
+};
+static char      s_k230_line[K230_LINE_MAX];
+static line_rx_t s_k230_rx =
+{
+    &s_k230_ring, s_k230_line, (uint16_t)K230_LINE_MAX, 0U, 0U, 0U, 0U
+};
 
 #endif /* K230 串口收发 */
 
@@ -277,25 +287,10 @@ static uint8_t mode_k230_word_cmp(const char *seg, uint8_t n, const char *s)
     return (k == n) ? 1 : 0;
 }
 
-/* K230 串口逐字节接收入口(ISR 上下文): 按行攒帧, 交主循环解析 */
+/* K230 串口逐字节接收入口(ISR 上下文): 只入环, 组帧在主循环 */
 void mode_rx_k230_byte(uint8_t byte)
 {
-    if (byte == '\n' || byte == '\r')
-    {
-        if (s_k230_rx_len > 0)
-        {
-            s_k230_rx_buf[s_k230_rx_len] = '\0';
-            s_k230_line_ready = 1;
-            s_k230_rx_len = 0;
-        }
-        return;
-    }
-    if (s_k230_rx_len >= (uint8_t)(K230_RX_BUF_MAX - 1U))
-    {
-        s_k230_rx_len = 0;             /* 单行过长, 丢弃重来 */
-        return;
-    }
-    s_k230_rx_buf[s_k230_rx_len++] = byte;
+    rx_ring_push(&s_k230_ring, byte);
 }
 
 /* 第四题: 解析 K230 上报的库位状态行。
@@ -333,7 +328,7 @@ static uint8_t mode_k230_parse_slot_states(const char *line)
                 return 1;
             }
 
-            p = q;                     /* 不是 6 个, 从这串之后继续找 */
+            p = q + n;                 /* 跳过这串: n>=1 保证游标前进(原写法 p=q 是死循环) */
         }
         else
         {
@@ -1207,17 +1202,28 @@ void mode_init(mode_motor_write_fn motor_write,
     s_drv_motor   = motor_write;
     s_drv_pid_tx  = pid_tx;
     s_drv_k230_tx = k230_tx;
+
+#if K230_SERIAL_COMM
+    /* K230 接收: 建环 + 组帧器(中断只入环) */
+    rx_ring_init(&s_k230_ring, s_k230_ring_buf, (uint16_t)sizeof(s_k230_ring_buf));
+    line_rx_init(&s_k230_rx, &s_k230_ring, s_k230_line, (uint16_t)sizeof(s_k230_line));
+#endif
 }
 
 /* 主循环节拍: 依次运行模式0~6 状态机 + K230 指令行解析(正式通信) */
 void mode_periodic(void)
 {
 #if K230_SERIAL_COMM
-    if (s_k230_line_ready)
+    /* 每拍最多解析 4 行: 串口洪泛也不会把按键/IMU/控制任务饿死 */
     {
-        s_k230_line_ready = 0;
-        s_k230_rx_len     = 0;
-        mode_k230_parse_line((const char *)s_k230_rx_buf);
+        char   *line;
+        uint8_t n = 0;
+
+        while ((n < 4U) && line_rx_poll(&s_k230_rx, 64U, &line))
+        {
+            mode_k230_parse_line(line);
+            n++;
+        }
     }
 #endif
 

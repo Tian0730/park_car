@@ -40,6 +40,7 @@
 #include "mode.h"
 #include <string.h>
 #include <stdio.h>
+#include "rx_ring.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -68,11 +69,17 @@ static uint8_t          s_ctrl_pause_depth = 0;
 static uint8_t  s_key_last[12]  = {0};    /* 各键上次电平(上升沿去抖) */
 static uint32_t s_key_db[12]    = {0};    /* 各键上次触发时间戳 */
 
-/* ---- PID 串口(USART3) 单字节接收缓冲(中断) ---- */
-static uint8_t  s_pid_rx_byte  = 0;
-static uint8_t  s_pid_rx_buf[80];
-static uint8_t  s_pid_rx_len   = 0;
-static volatile uint8_t s_pid_line_ready = 0;
+/* ---- PID 串口(USART3) 接收: 中断只入环, 主循环组帧(修 U04/U05) ---- */
+static uint8_t   s_pid_rx_byte = 0;                 /* HAL 单字节接收目标 */
+static uint8_t   s_pid_ring_buf[512];
+static rx_ring_t s_pid_ring;
+static char      s_pid_line[96];
+static line_rx_t s_pid_rx;
+
+/* ---- 串口运行统计(排障用): 调试串口发 "stat" 查看 ---- */
+static volatile uint32_t s_tx_ok_pid, s_tx_err_pid;
+static volatile uint32_t s_tx_ok_k230, s_tx_err_k230;
+static volatile uint32_t s_rx_err_pid, s_rx_err_k230;
 
 /* ---- K230 视觉串口(USART2) 单字节暂存: RXCplt 中断置位, 转发给 USER/mode 处理 ----
  * 正式通信(K230_SERIAL_COMM=1): 中断接收启用, 逐字节送入 mode.c 解析。
@@ -254,13 +261,19 @@ static void app_oled_delay_ms(uint32_t ms)
 
 /* ============================================================================
  * 5) PID 串口调试 —— pid_comms.pid_comms_tx_fn / 一行指令收齐
- *    USART3 @115200(同步模式，走 HAL_USART 阻塞收发)。写由主循环触发，
- *    RX 在中断里逐字节攒行，攒满一行交给主循环解析，避免在 ISR 阻塞发送。
+ *    USART3 @115200(异步 UART)。发送在主循环里阻塞完成(文本很短),
+ *    接收由中断入环、主循环组帧, ISR 内不做任何阻塞操作。
+ *    发送结果计入统计, 用 "stat" 指令查看(修 U06 的"发送失败不可见")。
  * ========================================================================== */
 static void app_pid_tx(const char *str)
 {
-    if (str)
-        HAL_USART_Transmit(&husart3, (uint8_t *)str, (uint16_t)strlen(str), 200U);
+    if (str == 0)
+        return;
+
+    if (HAL_UART_Transmit(&huart3, (uint8_t *)str, (uint16_t)strlen(str), 200U) == HAL_OK)
+        s_tx_ok_pid++;
+    else
+        s_tx_err_pid++;      /* 失败不重试、不刷屏, 只计数 */
 }
 
 /* K230 串口(USART2)发送: 向 K230 下发目标库位等信息。
@@ -268,39 +281,48 @@ static void app_pid_tx(const char *str)
 static void app_k230_tx(const char *str)
 {
 #if K230_SERIAL_COMM
-    if (str)
-        HAL_USART_Transmit(&husart2, (uint8_t *)str, (uint16_t)strlen(str), 200U);
+    if (str == 0)
+        return;
+
+    if (HAL_UART_Transmit(&huart2, (uint8_t *)str, (uint16_t)strlen(str), 200U) == HAL_OK)
+        s_tx_ok_k230++;
+    else
+        s_tx_err_k230++;
 #else
     (void)str;
 #endif
 }
 
+/* 中断里只入环: 组帧、解析全部留给主循环(U04) */
 static void app_pid_rx_byte(uint8_t byte)
 {
-    if (byte == '\n' || byte == '\r')
-    {
-        if (s_pid_rx_len > 0)
-        {
-            s_pid_rx_buf[s_pid_rx_len] = '\0';
-            s_pid_line_ready = 1;      /* 交主循环解析，ISR 内不做阻塞收发 */
-            s_pid_rx_len = 0;
-        }
-        return;
-    }
-    if (s_pid_rx_len >= (uint8_t)(sizeof(s_pid_rx_buf) - 1U))
-    {
-        s_pid_rx_len = 0;              /* 单行过长，丢弃重来 */
-        return;
-    }
-    s_pid_rx_buf[s_pid_rx_len++] = byte;
+    rx_ring_push(&s_pid_ring, byte);
 }
 
-/* 串口行命令：驱动层指令优先(yaw <deg> 设角度环目标)，其余转 pid_comms */
+/* 串口行命令：驱动层指令优先(yaw <deg> / stat)，其余转 pid_comms */
 static void app_parse_line(const char *line)
 {
     int v = 0, sign = 1, i = 0;
 
-    if (line && line[0] == 'y' && line[1] == 'a' && line[2] == 'w')
+    if (line == 0)
+        return;
+
+    /* 串口排障: TX 成功/失败、RX 错误、坏帧计数 */
+    if (strcmp(line, "stat") == 0)
+    {
+        char buf[128];
+
+        (void)snprintf(buf, sizeof(buf),
+                       "TX pid=%lu/%lu k230=%lu/%lu  RX err=%lu/%lu bad=%lu\r\n",
+                       (unsigned long)s_tx_ok_pid, (unsigned long)s_tx_err_pid,
+                       (unsigned long)s_tx_ok_k230, (unsigned long)s_tx_err_k230,
+                       (unsigned long)s_rx_err_pid, (unsigned long)s_rx_err_k230,
+                       (unsigned long)s_pid_rx.n_bad);
+        app_pid_tx(buf);
+        return;
+    }
+
+    if (line[0] == 'y' && line[1] == 'a' && line[2] == 'w')
     {
         i = 3;
         while (line[i] == ' ' || line[i] == '\t') i++;
@@ -783,9 +805,13 @@ static void app_control_init(void)
 
     IMU_AHRS_Init_Start();            /* 启动 MPU6050 非阻塞初始化 */
 
-    HAL_USART_Receive_IT(&husart3, &s_pid_rx_byte, 1U);  /* 开始收上位机命令 */
+    /* 接收通道: 先建环与组帧器, 再开单字节中断 */
+    rx_ring_init(&s_pid_ring, s_pid_ring_buf, (uint16_t)sizeof(s_pid_ring_buf));
+    line_rx_init(&s_pid_rx, &s_pid_ring, s_pid_line, (uint16_t)sizeof(s_pid_line));
+
+    (void)HAL_UART_Receive_IT(&huart3, &s_pid_rx_byte, 1U);  /* 开始收上位机命令 */
 #if K230_SERIAL_COMM
-    HAL_USART_Receive_IT(&husart2, &s_k230_rx_byte, 1U);  /* 正式开始收 K230 指令 */
+    (void)HAL_UART_Receive_IT(&huart2, &s_k230_rx_byte, 1U); /* 正式开始收 K230 指令 */
 #endif
 }
 
@@ -901,8 +927,8 @@ int main(void)
   MX_TIM9_Init();
   MX_TIM10_Init();
   MX_TIM12_Init();
-  MX_USART2_Init();
-  MX_USART3_Init();
+  MX_USART2_UART_Init();
+  MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
   app_drive_straight(); /* 上电初始化(模式1~6共用直行外设) */
   parking_init(app_parking_pause, app_parking_motor); /* 停车动作绑定驱动回调 */
@@ -925,10 +951,16 @@ int main(void)
     app_oled_periodic();   /* OLED 角度环状态页(I2C阻塞, 500ms一次) */
     mode_periodic();       /* 模式0~6 状态机(逐节拍驱动, 内含 K230 指令解析) */
 
-    if (s_pid_line_ready)  /* 上位机一行命令到齐，主循环统一解析 */
+    /* 上位机命令: 每拍最多解析 4 行, 避免长期占住主循环 */
     {
-        s_pid_line_ready = 0;
-        app_parse_line((const char *)s_pid_rx_buf);
+        char   *line;
+        uint8_t n = 0;
+
+        while ((n < 4U) && line_rx_poll(&s_pid_rx, 64U, &line))
+        {
+            app_parse_line(line);
+            n++;
+        }
     }
     HAL_Delay(2);
   }
@@ -982,21 +1014,44 @@ void SystemClock_Config(void)
 
 /* USER CODE BEGIN 4 */
 /**
-  * @brief USART 接收完成回调(ISR 上下文)：攒 PID 上位机命令的一行字节。
-  *        只把字节塞进缓冲并置"行就绪"标记，由主循环串行解析+回显。
+  * @brief UART 接收完成回调(ISR 上下文): 只把字节塞进环, 不做解析、不阻塞。
+  *        组帧与解析由主循环完成(修 U04: 不再和主循环共用行缓冲)。
   */
-void HAL_USART_RxCpltCallback(USART_HandleTypeDef *husart)
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (husart->Instance == USART3)
+    if (huart->Instance == USART3)
     {
         app_pid_rx_byte(s_pid_rx_byte);
-        HAL_USART_Receive_IT(&husart3, &s_pid_rx_byte, 1U);  /* 继续接收 */
+        (void)HAL_UART_Receive_IT(&huart3, &s_pid_rx_byte, 1U);  /* 继续接收 */
     }
-#if K230_SERIAL_COMM   /* 正式通信: USART2 中断逐字节送 mode.c 攒帧解析 */
-    else if (husart->Instance == USART2)   /* K230 视觉串口: 逐字节送入模式模块攒帧解析 */
+#if K230_SERIAL_COMM
+    else if (huart->Instance == USART2)
     {
-        mode_rx_k230_byte(s_k230_rx_byte);
-        HAL_USART_Receive_IT(&husart2, &s_k230_rx_byte, 1U);  /* 继续接收 */
+        mode_rx_k230_byte(s_k230_rx_byte);                       /* mode.c 也只入环 */
+        (void)HAL_UART_Receive_IT(&huart2, &s_k230_rx_byte, 1U);
+    }
+#endif
+}
+
+/**
+  * @brief UART 错误回调(ISR 上下文): ORE/FE/NE 之后 HAL 可能已经终止接收,
+  *        必须重新挂上, 否则该路串口会永久静默(修 U06)。
+  *        若 RX 仍在进行, Receive_IT 返回 HAL_BUSY, 忽略即可, 不会重复启动。
+  */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART3)
+    {
+        s_rx_err_pid++;
+        huart->ErrorCode = HAL_UART_ERROR_NONE;
+        (void)HAL_UART_Receive_IT(&huart3, &s_pid_rx_byte, 1U);
+    }
+#if K230_SERIAL_COMM
+    else if (huart->Instance == USART2)
+    {
+        s_rx_err_k230++;
+        huart->ErrorCode = HAL_UART_ERROR_NONE;
+        (void)HAL_UART_Receive_IT(&huart2, &s_k230_rx_byte, 1U);
     }
 #endif
 }
