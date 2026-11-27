@@ -9,8 +9,8 @@
  * 按键 1~12 的逻辑全部集中在此，由 main.c 的 app_key_action 转发调用。
  *
  * 按键分配(2025-11-26 重构版)：
- *   1  : 总控 = 模式选择(单击在模式0~6之间循环)
- *   2~7: 目标编号 1~6 (对应内部库位 A~F)
+ *   7  : 总控 = 模式选择(单击在模式0~6之间循环)
+ *   1~6: 目标编号 1~6 (对应内部库位 A~F)
  *   8,9,10 : 无功能
  *   11 : 数据确认(存储当前目标编号, 等待填入下一个数, 模式3准备第二个编号)
  *   12 : 上电确认, 按下发车
@@ -40,7 +40,7 @@ typedef enum
 
 #define KEY_DATA_MAX  8U    /* 可确认存储的数据条数 */
 
-/* 系统总控模式: 模式0~6, KEY1 单击循环 */
+/* 系统总控模式: 模式0~6, KEY7 单击循环 */
 typedef enum
 {
     KEY_SYS_MODE_0 = 0,     /* 模式0: 选目标编号->12延时0.5s发车->停后倒车入库->停5s->倒车区出库 */
@@ -62,7 +62,7 @@ typedef void (*key_launch_fn)(uint8_t mode, uint8_t slot);
 void KEY_Init(void);
 void KEY_Process(uint8_t key);      /* 处理一次按键按下(1~12) */
 
-/* KEY1 总控模式接口 */
+/* KEY7 总控模式接口 */
 void KEY_SetSysMode(uint8_t m);          /* 直接指定模式(0~6) */
 uint8_t KEY_GetSysMode(void);            /* 查询当前模式 */
 const char *KEY_GetSysModeText(void);    /* 当前模式短名(OLED/串口)  */

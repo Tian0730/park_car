@@ -6,8 +6,8 @@
  * 按键功能模块实现 (User/key.c)。
  *
  * 按键 1~12 的逻辑(2025-11-26 重构版)：
- *    1   : 总控 = 模式选择(单击在模式0~6之间循环)
- *    2~7 : 目标编号 1~6 (内部库位 A~F)
+ *    1~6   : 目标编号 1~6 (内部库位 A~F)
+ *    7     : 总控 = 模式选择(单击在模式0~6之间循环)
  *    8,9,10 : 无功能
  *    11  : 数据确认(存储当前目标编号, 等待填入下一个数, 模式3准备第二个编号)
  *    12  : 上电确认, 按下发车(经 KEY_BindLaunch 注入的驱动回调执行动作)
@@ -79,18 +79,20 @@ void KEY_Process(uint8_t key)
 {
     switch (key)
     {
-        /* 1: 总控=模式选择, 单击在模式0~6之间循环 */
-        case 1:
+        /* 6: 目标编号 6(库位 F, 同时自动填入"待确认值"供 KEY11 确认存储) */
+        case 6:  KEY_SetSlot(KEY_SLOT_F); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
+
+        /* 7: 总控=模式选择, 单击在模式0~6之间循环 */
+        case 7:
             KEY_SetSysMode((uint8_t)(((uint8_t)s_sys_mode + 1U) % (uint8_t)KEY_SYS_MODE_NUM));
             break;
 
-        /* 2~7: 目标编号 1~6 (内部库位 A~F, 同时自动填入"待确认值"供 KEY11 确认存储) */
-        case 2:  KEY_SetSlot(KEY_SLOT_A); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
-        case 3:  KEY_SetSlot(KEY_SLOT_B); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
-        case 4:  KEY_SetSlot(KEY_SLOT_C); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
-        case 5:  KEY_SetSlot(KEY_SLOT_D); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
-        case 6:  KEY_SetSlot(KEY_SLOT_E); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
-        case 7:  KEY_SetSlot(KEY_SLOT_F); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
+        /* 1~5: 目标编号 1~5 (内部库位 A~E) */
+        case 1:  KEY_SetSlot(KEY_SLOT_A); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
+        case 2:  KEY_SetSlot(KEY_SLOT_B); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
+        case 3:  KEY_SetSlot(KEY_SLOT_C); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
+        case 4:  KEY_SetSlot(KEY_SLOT_D); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
+        case 5:  KEY_SetSlot(KEY_SLOT_E); KEY_SetPendingValue((uint32_t)KEY_GetSlot()); break;
 
         /* 8,9,10: 无功能(按键映射已移除) */
 

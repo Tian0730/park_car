@@ -577,7 +577,7 @@ static void app_oled_periodic(void)
     /* 精简页：只显示航向(陀螺积分 TurnAngle, 与角度环反馈一致)与 IMU 状态 */
     app_oled_float(0, 0, "YAW", IMU_AHRS_TurnAngle_Get(), 3, 1);
 
-    /* 行2 模式短名(KEY1 选择) + 目标编号库位(按键2~7: A~F): 先清 2 字符块防残留 */
+    /* 行2 模式短名(KEY7 选择) + 目标编号库位(按键1~6: A~F): 先清 2 字符块防残留 */
     for (i = 5; i < 7; i++)
         OLED_ShowChar((uint8_t)(i * 6), 2, ' ', 8);
     OLED_ShowString(30, 2, (uint8_t *)KEY_GetSysModeText(), 8);
@@ -603,7 +603,7 @@ static void app_oled_periodic(void)
         default:                        OLED_ShowString(24, 6, (uint8_t *)"---", 8); break;
     }
 
-    /* 行6 右侧显示 KEY1 总控模式短名(0~6); 模式6 追加显示 K230 库位识别数字 */
+    /* 行6 右侧显示 KEY7 总控模式短名(0~6); 模式6 追加显示 K230 库位识别数字 */
     {
         const char *txt = NULL;
         uint8_t xx = 12, j;
@@ -630,8 +630,8 @@ static void app_oled_periodic(void)
 
 /* ============================================================================
  * 10) 按键：12 键 30ms 去抖(按下瞬间触发一次)
- *     KEY1 = 总控=模式0~6 循环选择(轻触切换, 逻辑在 User/key.c)
- *     KEY2~7 选目标编号 1~6(库位 A~F), KEY8~10 无功能, KEY11 数据确认,
+ *     KEY7 = 总控=模式0~6 循环选择(轻触切换, 逻辑在 User/key.c)
+ *     KEY1~6 选目标编号 1~6(库位 A~F), KEY8~10 无功能, KEY11 数据确认,
  *     KEY12 上电确认发车。详见 key.c 头注释。
  * ========================================================================== */
 
@@ -642,13 +642,13 @@ typedef struct
 } key_pin_t;
 
 static const key_pin_t s_key_pins[12] = {
-    { KEY1_GPIO_Port,  KEY1_Pin  },   /* 1: 总控=模式选择(0~6循环)   */
-    { KEY2_GPIO_Port,  KEY2_Pin  },   /* 2: 目标编号 1(库位 A)       */
-    { KEY3_GPIO_Port,  KEY3_Pin  },   /* 3: 目标编号 2(库位 B)       */
-    { KEY4_GPIO_Port,  KEY4_Pin  },   /* 4: 目标编号 3(库位 C)       */
-    { KEY5_GPIO_Port,  KEY5_Pin  },   /* 5: 目标编号 4(库位 D)       */
-    { KEY6_GPIO_Port,  KEY6_Pin  },   /* 6: 目标编号 5(库位 E)       */
-    { KEY7_GPIO_Port,  KEY7_Pin  },   /* 7: 目标编号 6(库位 F)       */
+    { KEY1_GPIO_Port,  KEY1_Pin  },   /* 1: 目标编号 1(库位 A)       */
+    { KEY2_GPIO_Port,  KEY2_Pin  },   /* 2: 目标编号 2(库位 B)       */
+    { KEY3_GPIO_Port,  KEY3_Pin  },   /* 3: 目标编号 3(库位 C)       */
+    { KEY4_GPIO_Port,  KEY4_Pin  },   /* 4: 目标编号 4(库位 D)       */
+    { KEY5_GPIO_Port,  KEY5_Pin  },   /* 5: 目标编号 5(库位 E)       */
+    { KEY6_GPIO_Port,  KEY6_Pin  },   /* 6: 目标编号 6(库位 F)       */
+    { KEY7_GPIO_Port,  KEY7_Pin  },   /* 7: 总控=模式选择(0~6循环)   */
     { KEY8_GPIO_Port,  KEY8_Pin  },   /* 8: 无功能                    */
     { KEY9_GPIO_Port,  KEY9_Pin  },   /* 9: 无功能                    */
     { KEY10_GPIO_Port, KEY10_Pin },   /* 10: 无功能                   */
@@ -779,7 +779,7 @@ static void app_control_init(void)
     OLED_ShowString(0, 0, (uint8_t *)"PARK CAR", 8);
     OLED_ShowString(0, 2, (uint8_t *)"CHIP<->ALGO", 8);
     OLED_ShowString(0, 4, (uint8_t *)"MOTOR OFF", 8);
-    OLED_ShowString(0, 6, (uint8_t *)"KEY1=MODE", 8);
+    OLED_ShowString(0, 6, (uint8_t *)"KEY7=MODE", 8);
 
     IMU_AHRS_Init_Start();            /* 启动 MPU6050 非阻塞初始化 */
 
@@ -807,7 +807,7 @@ static void app_motor_pwm_start(void)
 
 /* ============================================================================
  * 15) 上电初始化入口(2025-11-26 七模式重构版)。
- *     按键: 1=总控模式选择(0~6循环) 2~7=目标编号1~6 8~10=无功能
+ *     按键: 7=总控模式选择(0~6循环) 1~6=目标编号1~6 8~10=无功能
  *          11=数据确认(存储当前目标编号) 12=上电确认发车
  *     各模式均为"选目标编号 -> 延时0.5s发车(发K230库位信息) -> ..."，
  *     收到 K230 停车指令后执行对应入库/出库程序(详见 mode.c)。
@@ -853,11 +853,11 @@ static void app_drive_straight(void)
     mode_set_motor_enable(0);           /* 电机总闸默认关(归 User/mode 所有) */
     HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_RESET); /* 灯灭=关闸 */
 
-    /* 上电欢迎屏(KEY1 循环切换模式0~6, 随后 OLED 状态页显示模式短名与目标编号) */
+    /* 上电欢迎屏(KEY7 循环切换模式0~6, 随后 OLED 状态页显示模式短名与目标编号) */
     OLED_Clear();
     OLED_ShowString(0, 0, (uint8_t *)"MODE 0~6", 8);
-    OLED_ShowString(0, 2, (uint8_t *)"KEY1=PICK", 8);
-    OLED_ShowString(0, 4, (uint8_t *)"KB2-7=SLT", 8);
+    OLED_ShowString(0, 2, (uint8_t *)"KEY7=PICK", 8);
+    OLED_ShowString(0, 4, (uint8_t *)"KB1-6=SLT", 8);
     OLED_ShowString(0, 6, (uint8_t *)"START>KEY12", 8);
 }
 /* USER CODE END 0 */
@@ -909,7 +909,7 @@ int main(void)
   KEY_Init();                    /* 按键功能模块初始化(库位/方式/蜂鸣/数据) */
   mode_init(app_motor_write, app_pid_tx, app_k230_tx); /* 向模式模块注入驱动原语 */
   KEY_BindLaunch(mode_key_launch);         /* 绑定 KEY12 发车动作(模式模块分发) */
-  KEY_BindSysModeChange(mode_sys_changed); /* 绑定 KEY1 系统模式切换回调(模式模块) */
+  KEY_BindSysModeChange(mode_sys_changed); /* 绑定 KEY7 系统模式切换回调(模式模块) */
   /* USER CODE END 2 */
 
   /* Infinite loop */
