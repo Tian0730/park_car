@@ -70,17 +70,28 @@ void loop_reg_build_default(void)
     g_loop_speed.pid.kd      = 0.00f;
 
     /* 角度环：转向类，默认开
-     * 反馈/目标单位 = 0.1°，故偏航 1° 误差 = 10：
-     *   kp=5 → diff=50（base=250 时左右差 100），起步值，过弱可上调 */
+     * 反馈/目标单位 = 0.1°，偏航 1° 误差 = 10。
+     * 实车整定(2025-11): kd=0 无阻尼 => 大误差来回摆尾; ki=0 无积分 =>
+     * 小误差残差永远消不掉(回正无力)。对策: 保持 kp=4, 补 kd=2.5 压摆尾,
+     * ki=0.1 消小误差残差。
+     * 调参指引: 仍摆动=> kp↓ 或降基速; 回正太糯=> kp↑/ki↑; 高频抖=> kd↓; */
     g_loop_angle.name        = "angle";
     g_loop_angle.cls         = LOOP_CLASS_TURN;
     g_loop_angle.ctrl_type   = LOOP_CTRL_PID;
     g_loop_angle.enabled     = 1;
-    g_loop_angle.divider     = 2;
+    g_loop_angle.divider     = 1;
     g_loop_angle.priority    = 2;
-    g_loop_angle.pid.kp      = 5.00f;
-    g_loop_angle.pid.ki      = 0.00f;
-    g_loop_angle.pid.kd      = 0.00f;
+    g_loop_angle.pid.kp      = 4.00f;
+    g_loop_angle.pid.ki      = 1.50f;
+    /* kd: 误差差分=转弯阻尼，等价于 "-gyro_z" 内环，用来压大误差阶段的过冲摆尾 */
+    g_loop_angle.pid.kd      = 1.50f;
+    /* 输出限幅 ±200：base=250 时单侧最差 50、最好 450，
+     * 大偏航也不会"一侧归零"，调参更直观可控 */
+    g_loop_angle.pid.out_min = -200;
+    g_loop_angle.pid.out_max = 200;
+    /* 积分钳位 ±200(误差累计单位 0.1°)：ki=0.1 时最大 i_term≈20，
+     * 只够兜小稳态偏差，防止长时间直行的微量误差滚成积分导致突然发散 */
+    g_loop_angle.pid.int_limit = 200;
 
     /* 角速度环（陀螺仪）：转向类，默认开 */
     g_loop_gyro_rate.name       = "gyro_rate";

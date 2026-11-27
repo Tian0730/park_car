@@ -27,8 +27,8 @@
 /* 加速度计 LSB/g（±4g 量程: 8192） */
 #define IMU_AHRS_ACC_LSB_PER_G      8192.0f
 
-/* 陀螺仪 LSB/°/s（±2000dps 量程: 16.4） */
-#define IMU_AHRS_GYRO_LSB_PER_DPS   16.4f
+/* 陀螺仪 LSB/°/s（±500dps 量程: 65.5，比 ±2000dps 档刻度误差小很多） */
+#define IMU_AHRS_GYRO_LSB_PER_DPS   65.5f
 
 /* 温度传感器参数 */
 #define IMU_AHRS_TEMP_SENS          340.0f
@@ -52,6 +52,10 @@
 
 /* 默认控制周期（秒），dt 无效时的回退值 */
 #define IMU_AHRS_CTRL_PERIOD_S      0.01f
+
+/* 相邻两次姿态解算单步最大间隔(ms)：I2C 读失败/长时间卡顿时截断 dt，
+ * 防止用陈旧数据按大步长积分产生大角度误差 */
+#define IMU_AHRS_MAX_DT_MS          20U
 
 /* 弧度/角度转换 */
 #define IMU_AHRS_DEG2RAD            0.01745329251f

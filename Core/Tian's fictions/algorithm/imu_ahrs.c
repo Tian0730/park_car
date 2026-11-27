@@ -26,9 +26,9 @@
 #define MPU6050_RESET_CMD         0x80U
 #define MPU6050_WAKEUP_CMD        0x00U
 
-/* DLPF 42Hz, 2000dps, ±4g */
+/* DLPF 42Hz, 500dps, ±4g */
 #define MPU6050_CONFIG_42HZ       0x03U
-#define MPU6050_GYRO_2000DPS      0x18U
+#define MPU6050_GYRO_500DPS       0x08U
 #define MPU6050_ACCEL_4G          0x08U
 
 /* ================================================================
@@ -121,8 +121,27 @@ static uint32_t g_yaw_start_time = 0;
 static uint32_t g_yaw_calib_start_time = 0;
 static uint8_t g_yaw_enable = 0;
 
-/* 转弯角度（陀螺仪 Z 轴积分，短时高精度） */
-static float g_turn_angle = 0.0f;
+/* ================================================================
+ *  转弯角度（陀螺仪 Z 轴积分，短时高精度）
+ *  输入调理(2025-11 运动随机偏移修复)：
+ *    1) 一阶低通(25Hz)  ：压掉电机振动/底盘共振的高频分量，消除随机游走
+ *    2) 变化率限幅      ：抗 I2C 总线噪声产生的单拍坏点(巨大跳变)
+ *    3) 静止零偏吸收    ：|角速度|<阈值持续 0.2s 后，慢速把积分输入拉回 0
+ * ================================================================ */
+#define TURN_GZ_LPF_CUT_HZ    25.0f
+#define TURN_GZ_ACCEL_LIM     15000.0f /* °/s²: 物理角加速度上限(坏点判据) */
+#define TURN_GZ_SAT_DPS       300.0f   /* 饱和限幅 */
+#define TURN_STILL_THRESH_DPS 1.0f
+#define TURN_STILL_TIME_S     0.2f
+#define TURN_BIAS_GAIN        0.05f
+#define TURN_BIAS_CLAMP_DPS   1.0f
+
+static float   g_turn_angle = 0.0f;
+static float   s_turn_gz_prev = 0.0f;
+static float   s_turn_gz_filt = 0.0f;
+static float   s_turn_zero_bias = 0.0f;
+static float   s_turn_still_time = 0.0f;
+static uint8_t s_turn_gz_valid = 0;      /* 1: 已有上一拍基准 */
 
 /* ================================================================
  *  快速平方根倒数（Quake III 算法）
@@ -236,7 +255,7 @@ IMU_AHRS_Status_t IMU_AHRS_Init_Poll(void)
             /* 配置采样率、DLPF、量程 */
             if (imu_ahrs_write_reg(MPU6050_REG_SMPLRT_DIV,  0x00U) != 0 ||
                 imu_ahrs_write_reg(MPU6050_REG_CONFIG,      MPU6050_CONFIG_42HZ) != 0 ||
-                imu_ahrs_write_reg(MPU6050_REG_GYRO_CONFIG, MPU6050_GYRO_2000DPS) != 0 ||
+                imu_ahrs_write_reg(MPU6050_REG_GYRO_CONFIG, MPU6050_GYRO_500DPS) != 0 ||
                 imu_ahrs_write_reg(MPU6050_REG_ACCEL_CONFIG, MPU6050_ACCEL_4G) != 0)
             {
                 g_init_state = INIT_STATE_ERROR;
@@ -369,8 +388,57 @@ void IMU_AHRS_Update_Attitude(float dt_s)
     q0 *= recip_norm; q1 *= recip_norm; q2 *= recip_norm; q3 *= recip_norm;
     g_imu.q0 = q0; g_imu.q1 = q1; g_imu.q2 = q2; g_imu.q3 = q3;
 
-    /* 转弯角度累加（陀螺仪 Z 轴积分，短时高精度） */
-    g_turn_angle += g_imu.gyro_deg[2] * dt_s;
+    /* 转弯角度累加（陀螺仪 Z 轴积分，短时高精度）
+     * 输入调理(2025-11 运动随机偏移修复)：
+     *   ① 一阶低通(25Hz)压掉电机振动/底盘共振高频 → 消除随机游走；
+     *   ② 角加速度限幅剔除 I2C 总线噪声产生的单拍坏点(巨大跳变)；
+     *   ③ 静止(|角速度|持续 <1°/s 超 0.2s)时慢速把零偏吸收掉，
+     *      使停车静止时积分输入收敛为 0，读数稳定不漂。 */
+    {
+        float gz_in, step, max_step, alpha;
+
+        /* ① 一阶低通 25Hz: alpha = 2π·fc·Ts / (1 + 2π·fc·Ts) */
+        alpha = (6.2831853f * TURN_GZ_LPF_CUT_HZ * dt_s)
+              / (1.0f + 6.2831853f * TURN_GZ_LPF_CUT_HZ * dt_s);
+        if (alpha > 1.0f) alpha = 1.0f;
+        gz_in = s_turn_gz_filt + alpha * (g_imu.gyro_deg[2] - s_turn_gz_filt);
+        s_turn_gz_filt = gz_in;
+
+        /* ② 角加速度限幅（坏点剔除）：|本拍-上拍| ≤ ACCEL_LIM·dt */
+        if (s_turn_gz_valid)
+        {
+            max_step = TURN_GZ_ACCEL_LIM * dt_s;
+            step = gz_in - s_turn_gz_prev;
+            if (step > max_step)
+                gz_in = s_turn_gz_prev + max_step;
+            else if (step < -max_step)
+                gz_in = s_turn_gz_prev - max_step;
+        }
+        s_turn_gz_prev = gz_in;
+        s_turn_gz_valid = 1U;
+
+        /* ③ 静止零偏吸收：静止超 0.2s 后零偏估计向当前滤波角速度慢速收敛 */
+        if (fabsf(gz_in) < TURN_STILL_THRESH_DPS)
+        {
+            s_turn_still_time += dt_s;
+            if (s_turn_still_time >= TURN_STILL_TIME_S)
+            {
+                s_turn_zero_bias += TURN_BIAS_GAIN * (gz_in - s_turn_zero_bias);
+                if (s_turn_zero_bias >  TURN_BIAS_CLAMP_DPS) s_turn_zero_bias =  TURN_BIAS_CLAMP_DPS;
+                if (s_turn_zero_bias < -TURN_BIAS_CLAMP_DPS) s_turn_zero_bias = -TURN_BIAS_CLAMP_DPS;
+            }
+        }
+        else
+        {
+            s_turn_still_time = 0.0f;
+        }
+
+        /* ④ 去偏 + 饱和限幅 + 积分 */
+        gz_in -= s_turn_zero_bias;
+        if (gz_in >  TURN_GZ_SAT_DPS) gz_in =  TURN_GZ_SAT_DPS;
+        if (gz_in < -TURN_GZ_SAT_DPS) gz_in = -TURN_GZ_SAT_DPS;
+        g_turn_angle += gz_in * dt_s;
+    }
 
     /* 四元数转欧拉角 */
     g_imu.roll  = atan2f(2.0f * ((q0 * q1) + (q2 * q3)),

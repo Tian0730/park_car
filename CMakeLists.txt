@@ -42,9 +42,15 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined library search paths
 )
 
-# Add sources to executable
+# ---------------------------------------------------------------------------
+# 用户代码(非 CubeMX 生成), 分层如下:
+#   Core/User/    业务层: key.c 按键 / mode.c 六模式状态机 / parking.c 组合停车动作
+#   Core/Tian's fictions/algorithm/  算法层(控制环/编码器/IMU/OLED/调度/循迹等)
+# ---------------------------------------------------------------------------
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    # Algorithm layer (chip-independent control stack)
+    "Core/User/key.c"
+    "Core/User/mode.c"
+    "Core/User/parking.c"
     "Core/Tian's fictions/algorithm/control_loop.c"
     "Core/Tian's fictions/algorithm/encoder_speed.c"
     "Core/Tian's fictions/algorithm/imu_ahrs.c"
@@ -59,6 +65,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
+    "Core/User"
     "Core/Tian's fictions/algorithm"
 )
 

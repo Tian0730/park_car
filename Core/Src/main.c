@@ -35,7 +35,11 @@
 #include "pid_comms.h"
 #include "track_follow.h"
 #include "control_loop.h"
+#include "parking.h"
+#include "key.h"
+#include "mode.h"
 #include <string.h>
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -56,11 +60,11 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-/* ---- 电机总闸 ---- */
-static uint8_t  s_motor_enable = 0;    /* 上电默认关闸，PWM 全部输出 0(安全) */
+/* ---- 停车组合动作(USER/parking)：暂停控制调度的引用计数 ---- */
+static volatile uint8_t s_ctrl_paused = 0;   /* 1: 暂停 20ms 控制调度, 保停车动作独占 PWM */
+static uint8_t          s_ctrl_pause_depth = 0;
 
-/* ---- 按键测试(手动直控电机/LED) ---- */
-static uint8_t  s_key_test_mode = 0;      /* 1: 跳过控制调度, 电机只受按键控制 */
+/* ---- 按键去抖(KEY 模块/测试共用) ---- */
 static uint8_t  s_key_last[12]  = {0};    /* 各键上次电平(上升沿去抖) */
 static uint32_t s_key_db[12]    = {0};    /* 各键上次触发时间戳 */
 
@@ -70,15 +74,23 @@ static uint8_t  s_pid_rx_buf[80];
 static uint8_t  s_pid_rx_len   = 0;
 static volatile uint8_t s_pid_line_ready = 0;
 
+/* ---- K230 视觉串口(USART2) 单字节暂存: RXCplt 中断置位, 转发给 USER/mode 处理 ----
+ * 正式通信(K230_SERIAL_COMM=1): 中断接收启用, 逐字节送入 mode.c 解析。
+ * 模拟模式(0): 不收发串口, 由 mode.c 延时模拟指令。 */
+#if K230_SERIAL_COMM
+static uint8_t   s_k230_rx_byte = 0;
+#endif
+
 /* ---- 速度环目标 (mm/s)，上位机可用 pid_comms 指令或直接改这里 ---- */
 static volatile int32_t g_target_speed_mmps = 0;
 
-/* ---- 角度环目标 (航向 yaw °)，直行默认 0°，串口 "yaw <deg>" 可改 ---- */
-static int32_t g_target_yaw = 0;
+/* ---- 角度环目标 (航向 yaw °)，直行默认 0°，串口 "yaw <deg>" 可改 ----
+ * 非 static: USER/mode 模块需要读写该目标(停车入库/出库原地转向)。 */
+int32_t g_target_yaw = 0;
 
 /* ---- 周期性任务节拍时间戳 ---- */
 static uint32_t s_imu_last_ms = 0;
-static int32_t  s_imu_dt_ms   = 10;
+static int32_t  s_imu_dt_ms   = 5;    /* 默认 5ms → 200Hz 采样解算，奈奎斯特 100Hz，压振动折混 */
 static uint8_t  s_imu_enabled = 0;      /* IMU 姿态解算一次性使能 */
 static uint32_t s_trk_last_ms = 0;
 static int32_t  s_trk_dt_ms   = 10;
@@ -109,7 +121,7 @@ static void app_motor_pwm_start(void);        /* TIM9/TIM12 PWM 启动 */
  * 的读写原语绑定到算法层的回调接缝上。算法层文件无需任何改动。
  *
  * 接线清单：
- *   wheel_dist     <-- TIM9/TIM12 电机PWM + 电机使能总闸(KEY1)
+ *   wheel_dist     <-- TIM9/TIM12 电机PWM + 电机总闸(mode模块控制)
  *   encoder_speed  <-- TIM1/TIM3/TIM4/TIM8 正交编码器(16位计数)
  *   imu_ahrs       <-- I2C2(MPU6050) + HAL_GetTick() 时间基准
  *   oled_ssd1306   <-- I2C1(SSD1306)
@@ -131,10 +143,12 @@ static void app_motor_pwm_start(void);        /* TIM9/TIM12 PWM 启动 */
  *    算法层幅值范围 0~999，这里按 TIM ARR 线性换算为比较值，
  *    无论定时常数如何配置，占空比语义都正确。
  *    通道映射(与 wheel_dist 通道一一对应)：
- *        WHEEL_MOTOR_LEFT        -> 前桥 TIM12 CH1(FM_PWMA)
- *        WHEEL_MOTOR_RIGHT       -> 前桥 TIM12 CH2(FM_PWMB)
- *        WHEEL_MOTOR_LEFT_REAR   -> 后桥 TIM9  CH1(BM_PWMA)
- *        WHEEL_MOTOR_RIGHT_REAR  -> 后桥 TIM9  CH2(BM_PWMB)
+ *        前桥两路、后桥两路 均经轮子测试确认: PWM 引脚与物理轮左右交叉,
+ *        故软件处按以下对调(2025-11 校准)：
+ *        WHEEL_MOTOR_LEFT        -> 前桥 TIM12 CH1(FM_PWMA / PB14, 实际左前)
+ *        WHEEL_MOTOR_RIGHT       -> 前桥 TIM12 CH2(FM_PWMB / PB15, 实际右前)
+ *        WHEEL_MOTOR_LEFT_REAR   -> 后桥 TIM9  CH2(BM_PWMB / PE6,  实际左后)
+ *        WHEEL_MOTOR_RIGHT_REAR  -> 后桥 TIM9  CH1(BM_PWMA / PE5,  实际右后)
  * ========================================================================== */
 static void app_pwm_set(TIM_HandleTypeDef *htim, uint32_t ch, uint32_t value)
 {
@@ -149,15 +163,18 @@ static void app_pwm_set(TIM_HandleTypeDef *htim, uint32_t ch, uint32_t value)
 
 static void app_motor_write(wheel_motor_t ch, uint32_t value)
 {
-    if (!s_motor_enable)                 /* 总闸未开：一律输出 0，防上电乱跑 */
+    if (!mode_get_motor_enable())        /* 总闸未开：一律输出 0，防上电乱跑(总闸归 User/mode 所有) */
         value = 0U;
 
     switch (ch)
     {
+        /* 轮子测试结果：PWM 引脚与物理轮左右交叉，此处对调修正。
+         * 对调前提：编码器通道按物理轮位命名(ENC_CH_LEFT=左前...)，
+         * 对调后 命令->物理轮<-反馈 一一对应，PID 方向语义不变。 */
         case WHEEL_MOTOR_LEFT:       app_pwm_set(&htim12, TIM_CHANNEL_1, value); break;
         case WHEEL_MOTOR_RIGHT:      app_pwm_set(&htim12, TIM_CHANNEL_2, value); break;
-        case WHEEL_MOTOR_LEFT_REAR:  app_pwm_set(&htim9,  TIM_CHANNEL_1, value); break;
-        case WHEEL_MOTOR_RIGHT_REAR: app_pwm_set(&htim9,  TIM_CHANNEL_2, value); break;
+        case WHEEL_MOTOR_LEFT_REAR:  app_pwm_set(&htim9,  TIM_CHANNEL_2, value); break;
+        case WHEEL_MOTOR_RIGHT_REAR: app_pwm_set(&htim9,  TIM_CHANNEL_1, value); break;
         default: break;
     }
 }
@@ -246,6 +263,18 @@ static void app_pid_tx(const char *str)
         HAL_USART_Transmit(&husart3, (uint8_t *)str, (uint16_t)strlen(str), 200U);
 }
 
+/* K230 串口(USART2)发送: 向 K230 下发目标库位等信息。
+ * 正式通信(K230_SERIAL_COMM=1): 真实发送; 模拟模式(0): 不发。 */
+static void app_k230_tx(const char *str)
+{
+#if K230_SERIAL_COMM
+    if (str)
+        HAL_USART_Transmit(&husart2, (uint8_t *)str, (uint16_t)strlen(str), 200U);
+#else
+    (void)str;
+#endif
+}
+
 static void app_pid_rx_byte(uint8_t byte)
 {
     if (byte == '\n' || byte == '\r')
@@ -316,12 +345,24 @@ static int32_t app_sp_speed(control_loop_t *lp)      /* 速度环目标 */
     return g_target_speed_mmps;
 }
 
-static int32_t app_fb_angle(control_loop_t *lp)      /* 角度环反馈: 航向 yaw(单位 0.1°, 取整死区≤0.1°) */
+/* YAW 方向标定符号：决定角度环闭环极性。
+ *   实车标定(2025-11): MPU6050 平装顶面朝上, 车头向右转时读数减小(顺时针=负),
+ *   故反馈需乘 -1 转成 "右偏=正反馈误差" 才能闭环回正。
+ * 判定：开闸后车能自动回正 => 符号对；若越摆越大(正反馈) => 把此宏取反。
+ *
+ * 反馈量说明(2025-11 运动抖动修复): 角度环反馈从"Mahony 四元数 yaw"切换为
+ * "纯陀螺 Z 轴积分航向 IMU_AHRS_TurnAngle_Get()"。四元数 yaw 在运动时会被
+ * 线性/离心加速度经 Mahony 校正污染而随机偏移(无磁力计绝对基准, 无法收敛)；
+ * 陀螺积分只依赖角速度零偏, 与加速运动无关, 静态/动态都稳定。基准在
+ * 合闸发车时由 mode_set_motor_enable 清零(0°=合闸瞬间车头方向)。 */
+#define APP_YAW_SIGN   -1
+
+static int32_t app_fb_angle(control_loop_t *lp)      /* 角度环反馈: 航向 yaw(单位 0.1°) */
 {
     (void)lp;
     if (IMU_AHRS_GetStatus() != IMU_AHRS_STATUS_READY)
         return 0;
-    return (int32_t)(IMU_AHRS_GetData()->yaw * 10.0f);
+    return (int32_t)(APP_YAW_SIGN * IMU_AHRS_TurnAngle_Get() * 10.0f);
 }
 
 static int32_t app_sp_angle(control_loop_t *lp)      /* 期望航向(串口 yaw 命令可调, 与反馈同单位 0.1°) */
@@ -364,9 +405,34 @@ void app_sample_tick_isr(void)
     if (++s_ctrl_divider >= 4U)        /* 每 4 拍 = 20ms */
     {
         s_ctrl_divider = 0U;
-        if (!s_key_test_mode)          /* 按键直控模式:跳过控制调度,防周期覆盖 */
+        if (!s_ctrl_paused)               /* 停车动作期:暂停控制调度 */
             Scheduler_Tick();          /* 各环 exec -> Mixer_Apply -> wheel_dist_run */
     }
+}
+
+/* ============================================================================
+ * 7.5) 停车组合动作(USER/parking)驱动出口
+ *      停车动作期间暂停 20ms 调度, 防止角度环周期覆盖 PWM; 引用计数嵌套安全。
+ * ========================================================================== */
+void app_parking_pause(uint8_t on)
+{
+    if (on)
+    {
+        if (s_ctrl_pause_depth == 0U)
+            s_ctrl_paused = 1;
+        s_ctrl_pause_depth++;
+    }
+    else if (s_ctrl_pause_depth > 0U)
+    {
+        s_ctrl_pause_depth--;
+        if (s_ctrl_pause_depth == 0U)
+            s_ctrl_paused = 0;
+    }
+}
+
+void app_parking_motor(wheel_motor_t ch, uint32_t value)
+{
+    app_motor_write(ch, value);
 }
 
 /* ============================================================================
@@ -401,10 +467,22 @@ static void app_imu_periodic(void)
         }
         if ((now - s_imu_last_ms) >= (uint32_t)s_imu_dt_ms)
         {
-            s_imu_dt_ms = (int32_t)(now - s_imu_last_ms);
-            s_imu_last_ms = now;
             if (IMU_AHRS_Update_Data() == 0)
+            {
+                /* 读成功：用真实经过时间积分；截断长时间卡顿，防单步大步长 */
+                s_imu_dt_ms = (int32_t)(now - s_imu_last_ms);
+                if (s_imu_dt_ms > (int32_t)IMU_AHRS_MAX_DT_MS)
+                    s_imu_dt_ms = (int32_t)IMU_AHRS_MAX_DT_MS;
                 IMU_AHRS_Update_Attitude((float)s_imu_dt_ms / 1000.0f);
+                s_imu_last_ms = now;
+            }
+            else if ((now - s_imu_last_ms) > (uint32_t)IMU_AHRS_MAX_DT_MS)
+            {
+                /* 读失败且已超最大间隔: 推进时间戳，避免主循环对坏 I2C 空转 */
+                s_imu_dt_ms = (int32_t)IMU_AHRS_MAX_DT_MS;
+                s_imu_last_ms = now;
+            }
+            /* 读失败未超时: 不推进时间戳，下轮立即重试；成功时按真实间隔积分 */
         }
     }
 }
@@ -420,35 +498,6 @@ static void app_track_periodic(void)
         trk_update_sensors();
         trk_update_position_pid((float)s_trk_dt_ms / 1000.0f);
     }
-}
-
-/* 实测 yaw 漂移率(°/s)：每 2s 采样一次 yaw，处理 ±180° 缠绕后取差值/时间 */
-static float app_yaw_drift_deg_s(void)
-{
-    static uint32_t s_prev_ms = 0;
-    static float    s_prev_yaw = 0.0f;
-    static uint8_t  s_valid = 0;
-    static float    s_rate = 0.0f;
-    uint32_t now_ms;
-    float yaw_now, dy;
-
-    now_ms = HAL_GetTick();
-    yaw_now = IMU_AHRS_GetData()->yaw;
-
-    if ((now_ms - s_prev_ms) >= 2000U)
-    {
-        if (s_valid)
-        {
-            dy = yaw_now - s_prev_yaw;
-            while (dy > 180.0f)  dy -= 360.0f;   /* 穿越 ±180 断点不误判为大角度 */
-            while (dy < -180.0f) dy += 360.0f;
-            s_rate = dy / ((float)(now_ms - s_prev_ms) / 1000.0f);
-        }
-        s_valid   = 1;
-        s_prev_ms = now_ms;
-        s_prev_yaw = yaw_now;
-    }
-    return s_rate;
 }
 
 /* 带符号浮点槽：lab(任意长) + 号 + idec位整数 + [. + fdec位小数]，先清后写 */
@@ -509,7 +558,6 @@ static void app_oled_float(uint8_t x, uint8_t y, const char *lab, float v,
 static void app_oled_periodic(void)
 {
     uint32_t now = HAL_GetTick();
-    const IMU_AHRS_Data_t *d;
     uint8_t i;
 
     if ((now - s_oled_last_ms) < 500U)  /* 500ms 刷新一次(仅重绘动态区) */
@@ -521,16 +569,27 @@ static void app_oled_periodic(void)
         s_oled_inited = 1;
         OLED_Clear();
         OLED_ShowString(0, 6, (uint8_t *)"IMU:", 8);
+        OLED_ShowString(0, 2, (uint8_t *)"MODE:", 8);   /* 目标编号区: MODE:<模式> SLT:<库位> */
+        OLED_ShowString(42, 2, (uint8_t *)"SLT:", 8);
+        OLED_ShowString(0, 4, (uint8_t *)"BZ", 8);
     }
 
-    d = IMU_AHRS_GetData();             /* 始终返回静态结构，未就绪时全 0 */
+    /* 精简页：只显示航向(陀螺积分 TurnAngle, 与角度环反馈一致)与 IMU 状态 */
+    app_oled_float(0, 0, "YAW", IMU_AHRS_TurnAngle_Get(), 3, 1);
 
-    /* 角度环调参页：实际/目标 yaw + 角速度反馈 + 漂移率 + 温度 */
-    app_oled_float(0,  0, "YAW", d->yaw,                    3, 1);
-    app_oled_float(0,  2, "SP",  (float)g_target_yaw,       3, 1);
-    app_oled_float(64, 2, "gZ",  d->gyro_deg[2],            4, 0);
-    app_oled_float(0,  4, "DR",  app_yaw_drift_deg_s(),     1, 2);
-    app_oled_float(64, 4, "T",   d->temp_c,                 2, 1);
+    /* 行2 模式短名(KEY1 选择) + 目标编号库位(按键2~7: A~F): 先清 2 字符块防残留 */
+    for (i = 5; i < 7; i++)
+        OLED_ShowChar((uint8_t)(i * 6), 2, ' ', 8);
+    OLED_ShowString(30, 2, (uint8_t *)KEY_GetSysModeText(), 8);
+    OLED_ShowChar(66, 2, (uint8_t)('A' + KEY_GetSlot()), 8);
+
+    /* 行4 蜂鸣器 + 数据计数 + 上电确认 */
+    for (i = 0; i < 11; i++)
+        OLED_ShowChar((uint8_t)(i * 6), 4, ' ', 8);
+    OLED_ShowString(0, 4, (uint8_t *)(KEY_GetBuzzer() ? "BZ1" : "BZ0"), 8);
+    OLED_ShowString(24, 4, (uint8_t *)"CNT", 8);
+    OLED_ShowNum(48, 4, (uint32_t)KEY_GetDataCount(), 2, 8);
+    OLED_ShowString(66, 4, (uint8_t *)(KEY_GetBootConfirmed() ? "RDY" : "----"), 8);
 
     /* 行6 左侧 IMU 状态：先清 8 字符块防变长残留(RDY/INIT/ERR/---) */
     for (i = 0; i < 8; i++)
@@ -543,12 +602,37 @@ static void app_oled_periodic(void)
         case IMU_AHRS_STATUS_ERROR:     OLED_ShowString(24, 6, (uint8_t *)"ERR", 8); break;
         default:                        OLED_ShowString(24, 6, (uint8_t *)"---", 8); break;
     }
+
+    /* 行6 右侧显示 KEY1 总控模式短名(0~6); 模式6 追加显示 K230 库位识别数字 */
+    {
+        const char *txt = NULL;
+        uint8_t xx = 12, j;
+
+        if (KEY_GetSysMode() == KEY_SYS_MODE_6)
+            txt = mode_get_k230_slot_text();
+
+        for (i = 12; i < 21; i++)        /* 先清 9 字符块防残留 */
+            OLED_ShowChar((uint8_t)(i * 6), 6, ' ', 8);
+
+        OLED_ShowString(72, 6, (uint8_t *)KEY_GetSysModeText(), 8);  /* 模式短名 */
+
+        if (txt && txt[0])
+        {
+            xx = 78;                       /* 短名之后开始打数字 */
+            for (j = 0; (i = (uint8_t)(xx + j * 6)) < 126; j++)  /* 防越界 */
+            {
+                if (txt[j] == '\0') break;
+                OLED_ShowChar(i, 6, (uint8_t)txt[j], 8);
+            }
+        }
+    }
 }
 
 /* ============================================================================
  * 10) 按键：12 键 30ms 去抖(按下瞬间触发一次)
- *     KEY1 = 电机总闸 ARM/OFF(轻触切换, LED1 作状态灯)
- *     KEY2=LED2亮  KEY3=LED3亮  KEY9=LED2灭  KEY10=LED3灭，其余键无动作。
+ *     KEY1 = 总控=模式0~6 循环选择(轻触切换, 逻辑在 User/key.c)
+ *     KEY2~7 选目标编号 1~6(库位 A~F), KEY8~10 无功能, KEY11 数据确认,
+ *     KEY12 上电确认发车。详见 key.c 头注释。
  * ========================================================================== */
 
 typedef struct
@@ -558,42 +642,27 @@ typedef struct
 } key_pin_t;
 
 static const key_pin_t s_key_pins[12] = {
-    { KEY1_GPIO_Port,  KEY1_Pin  },   /*  1: 左前 转 */
-    { KEY2_GPIO_Port,  KEY2_Pin  },   /*  2: 左前 停 */
-    { KEY3_GPIO_Port,  KEY3_Pin  },   /*  3: 右前 转 */
-    { KEY4_GPIO_Port,  KEY4_Pin  },   /*  4: 右前 停 */
-    { KEY5_GPIO_Port,  KEY5_Pin  },   /*  5: 左后 转 */
-    { KEY6_GPIO_Port,  KEY6_Pin  },   /*  6: 左后 停 */
-    { KEY7_GPIO_Port,  KEY7_Pin  },   /*  7: 右后 转 */
-    { KEY8_GPIO_Port,  KEY8_Pin  },   /*  8: 右后 停 */
-    { KEY9_GPIO_Port,  KEY9_Pin  },   /*  9: LED2 亮 */
-    { KEY10_GPIO_Port, KEY10_Pin },   /* 10: LED3 亮 */
-    { KEY11_GPIO_Port, KEY11_Pin },   /* 11: 预留 */
-    { KEY12_GPIO_Port, KEY12_Pin },   /* 12: 预留 */
+    { KEY1_GPIO_Port,  KEY1_Pin  },   /* 1: 总控=模式选择(0~6循环)   */
+    { KEY2_GPIO_Port,  KEY2_Pin  },   /* 2: 目标编号 1(库位 A)       */
+    { KEY3_GPIO_Port,  KEY3_Pin  },   /* 3: 目标编号 2(库位 B)       */
+    { KEY4_GPIO_Port,  KEY4_Pin  },   /* 4: 目标编号 3(库位 C)       */
+    { KEY5_GPIO_Port,  KEY5_Pin  },   /* 5: 目标编号 4(库位 D)       */
+    { KEY6_GPIO_Port,  KEY6_Pin  },   /* 6: 目标编号 5(库位 E)       */
+    { KEY7_GPIO_Port,  KEY7_Pin  },   /* 7: 目标编号 6(库位 F)       */
+    { KEY8_GPIO_Port,  KEY8_Pin  },   /* 8: 无功能                    */
+    { KEY9_GPIO_Port,  KEY9_Pin  },   /* 9: 无功能                    */
+    { KEY10_GPIO_Port, KEY10_Pin },   /* 10: 无功能                   */
+    { KEY11_GPIO_Port, KEY11_Pin },   /* 11: 数据确认(存当前编号)     */
+    { KEY12_GPIO_Port, KEY12_Pin },   /* 12: 上电确认/发车            */
 };
 
 static void app_key_action(uint8_t key)
 {
     switch (key)
     {
-        case 1:  /* KEY1: 电机总闸 ARM/OFF */
-            s_motor_enable = (uint8_t)!s_motor_enable;
-            HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin,
-                              s_motor_enable ? GPIO_PIN_SET : GPIO_PIN_RESET);
-            if (!s_motor_enable)        /* 关闸立即清 0 四路 PWM 刹车 */
-            {
-                app_motor_write(WHEEL_MOTOR_LEFT,       0U);
-                app_motor_write(WHEEL_MOTOR_RIGHT,      0U);
-                app_motor_write(WHEEL_MOTOR_LEFT_REAR,  0U);
-                app_motor_write(WHEEL_MOTOR_RIGHT_REAR, 0U);
-            }
-            app_pid_tx(s_motor_enable ? "MOTOR ON\r\n" : "MOTOR OFF\r\n");
+        default: /* 按键 1~12 全部交给 User/key 模块处理(映射见 s_key_pins) */
+            KEY_Process(key);
             break;
-        case 2:  HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);   break;
-        case 3:  HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, GPIO_PIN_SET);   break;
-        case 9:  HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET); break;
-        case 10: HAL_GPIO_WritePin(LED3_GPIO_Port, LED3_Pin, GPIO_PIN_RESET); break;
-        default: break;
     }
 }
 
@@ -653,7 +722,7 @@ static void app_control_init(void)
         .filter_alpha       = ENC_FILTER_ALPHA,
     };
     const trk_follow_config_t trk_cfg = {
-        .kp                 = 3.0f,
+        .kp                 = 1.0f,
         .ki                 = 0.0f,
         .kd                 = 1.0f,
         .max_correction     = 500,
@@ -710,11 +779,14 @@ static void app_control_init(void)
     OLED_ShowString(0, 0, (uint8_t *)"PARK CAR", 8);
     OLED_ShowString(0, 2, (uint8_t *)"CHIP<->ALGO", 8);
     OLED_ShowString(0, 4, (uint8_t *)"MOTOR OFF", 8);
-    OLED_ShowString(0, 6, (uint8_t *)"KEY1=ARM", 8);
+    OLED_ShowString(0, 6, (uint8_t *)"KEY1=MODE", 8);
 
     IMU_AHRS_Init_Start();            /* 启动 MPU6050 非阻塞初始化 */
 
     HAL_USART_Receive_IT(&husart3, &s_pid_rx_byte, 1U);  /* 开始收上位机命令 */
+#if K230_SERIAL_COMM
+    HAL_USART_Receive_IT(&husart2, &s_k230_rx_byte, 1U);  /* 正式开始收 K230 指令 */
+#endif
 }
 
 static void app_encoder_start_timers(void)
@@ -734,13 +806,13 @@ static void app_motor_pwm_start(void)
 }
 
 /* ============================================================================
- * 15) 直行模式(角度环 PID 调试图)：唯一的控制环 = 陀螺仪 yaw 角度环。
- *     差速独占给 angle.diff(其余环 speed/gyro_rate/track 全部禁用)，
- *     前进动力来自固定基础油门，目标航向默认 0°(上电方向)。
- *     串口 "yaw <deg>" 改目标，pid 命令在线调 angle 的 kp/ki/kd。
- *     电机总闸默认关闭，KEY1 随时切换，OLED 实时显示 yaw/目标/角速度。
+ * 15) 上电初始化入口(2025-11-26 七模式重构版)。
+ *     按键: 1=总控模式选择(0~6循环) 2~7=目标编号1~6 8~10=无功能
+ *          11=数据确认(存储当前目标编号) 12=上电确认发车
+ *     各模式均为"选目标编号 -> 延时0.5s发车(发K230库位信息) -> ..."，
+ *     收到 K230 停车指令后执行对应入库/出库程序(详见 mode.c)。
+ *     电机总闸默认关闭，KEY12 发车时开闸。
  * ========================================================================== */
-#define STRAIGHT_BASE  250U    /* 直行基础油门 0~999(≈25% 占空比) */
 
 static void app_drive_straight(void)
 {
@@ -770,23 +842,23 @@ static void app_drive_straight(void)
     HAL_GPIO_WritePin(FM_BIN1_GPIO_Port, FM_BIN1_Pin, GPIO_PIN_RESET);
     HAL_GPIO_WritePin(FM_BIN2_GPIO_Port, FM_BIN2_Pin, GPIO_PIN_SET);
 
-    HAL_GPIO_WritePin(GPIOE, BM_AIN2_Pin, GPIO_PIN_SET);       /* 后左：整体取反 */
+    HAL_GPIO_WritePin(GPIOE, BM_AIN2_Pin, GPIO_PIN_SET);       /* 右后(BM-A=实际右后)：导线反接取反 */
     HAL_GPIO_WritePin(GPIOE, BM_AIN1_Pin, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(GPIOE, BM_BIN1_Pin, GPIO_PIN_SET);       /* 后右：整体取反 */
+    HAL_GPIO_WritePin(GPIOE, BM_BIN1_Pin, GPIO_PIN_SET);       /* 左后(BM-B=实际左后)：导线反接取反 */
     HAL_GPIO_WritePin(GPIOE, BM_BIN2_Pin, GPIO_PIN_RESET);
 
-    /* 直行配置：固定油门 + 目标航向 0°，总闸默认关(KEY1 开) */
+    /* 直行配置：固定油门 + 目标航向 0°，总闸默认关(KEY12 发车) */
     Mixer_SetBaseSpeed(STRAIGHT_BASE);
     g_target_yaw = 0;
-    s_motor_enable = 0;
+    mode_set_motor_enable(0);           /* 电机总闸默认关(归 User/mode 所有) */
     HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_RESET); /* 灯灭=关闸 */
 
-    /* 上电欢迎屏(随后 app_oled_periodic 接管角度环状态页) */
+    /* 上电欢迎屏(KEY1 循环切换模式0~6, 随后 OLED 状态页显示模式短名与目标编号) */
     OLED_Clear();
-    OLED_ShowString(0, 0, (uint8_t *)"YAW STRAIGHT", 8);
-    OLED_ShowString(0, 2, (uint8_t *)"KEY1=MOTOR", 8);
-    OLED_ShowString(0, 4, (uint8_t *)"PID:ANGLE", 8);
-    OLED_ShowString(0, 6, (uint8_t *)"YAW SP=000", 8);
+    OLED_ShowString(0, 0, (uint8_t *)"MODE 0~6", 8);
+    OLED_ShowString(0, 2, (uint8_t *)"KEY1=PICK", 8);
+    OLED_ShowString(0, 4, (uint8_t *)"KB2-7=SLT", 8);
+    OLED_ShowString(0, 6, (uint8_t *)"START>KEY12", 8);
 }
 /* USER CODE END 0 */
 
@@ -832,7 +904,12 @@ int main(void)
   MX_USART2_Init();
   MX_USART3_Init();
   /* USER CODE BEGIN 2 */
-  app_drive_straight(); /* 直行模式: 仅陀螺仪角度环, 串口调 PID */
+  app_drive_straight(); /* 上电初始化(模式1~6共用直行外设) */
+  parking_init(app_parking_pause, app_parking_motor); /* 停车动作绑定驱动回调 */
+  KEY_Init();                    /* 按键功能模块初始化(库位/方式/蜂鸣/数据) */
+  mode_init(app_motor_write, app_pid_tx, app_k230_tx); /* 向模式模块注入驱动原语 */
+  KEY_BindLaunch(mode_key_launch);         /* 绑定 KEY12 发车动作(模式模块分发) */
+  KEY_BindSysModeChange(mode_sys_changed); /* 绑定 KEY1 系统模式切换回调(模式模块) */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -842,10 +919,11 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    app_key_scan();        /* KEY1=总闸 / LED2/3 指示 */
+    app_key_scan();        /* 12键去抖扫描(映射见 s_key_pins) */
     app_imu_periodic();    /* MPU6050 初始化轮询 / 数据采样 / 姿态解算 */
     app_track_periodic();  /* 循迹更新(未接线始终白, 环已禁用, 无副作用) */
     app_oled_periodic();   /* OLED 角度环状态页(I2C阻塞, 500ms一次) */
+    mode_periodic();       /* 模式0~6 状态机(逐节拍驱动, 内含 K230 指令解析) */
 
     if (s_pid_line_ready)  /* 上位机一行命令到齐，主循环统一解析 */
     {
@@ -914,6 +992,13 @@ void HAL_USART_RxCpltCallback(USART_HandleTypeDef *husart)
         app_pid_rx_byte(s_pid_rx_byte);
         HAL_USART_Receive_IT(&husart3, &s_pid_rx_byte, 1U);  /* 继续接收 */
     }
+#if K230_SERIAL_COMM   /* 正式通信: USART2 中断逐字节送 mode.c 攒帧解析 */
+    else if (husart->Instance == USART2)   /* K230 视觉串口: 逐字节送入模式模块攒帧解析 */
+    {
+        mode_rx_k230_byte(s_k230_rx_byte);
+        HAL_USART_Receive_IT(&husart2, &s_k230_rx_byte, 1U);  /* 继续接收 */
+    }
+#endif
 }
 /* USER CODE END 4 */
 
