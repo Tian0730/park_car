@@ -81,7 +81,7 @@ static volatile uint32_t s_tx_ok_pid, s_tx_err_pid;
 static volatile uint32_t s_tx_ok_k230, s_tx_err_k230;
 static volatile uint32_t s_rx_err_pid, s_rx_err_k230;
 
-/* ---- K230 视觉串口(USART2) 单字节暂存: RXCplt 中断置位, 转发给 USER/mode 处理 ----
+/* ---- K230 视觉串口(USART3, 9600/8N1/PD8/PD9) 单字节暂存 ---------------
  * 正式通信(K230_SERIAL_COMM=1): 中断接收启用, 逐字节送入 mode.c 解析。
  * 模拟模式(0): 不收发串口, 由 mode.c 延时模拟指令。 */
 #if K230_SERIAL_COMM
@@ -260,23 +260,16 @@ static void app_oled_delay_ms(uint32_t ms)
 }
 
 /* ============================================================================
- * 5) PID 串口调试 —— pid_comms.pid_comms_tx_fn / 一行指令收齐
- *    USART3 @115200(异步 UART)。发送在主循环里阻塞完成(文本很短),
- *    接收由中断入环、主循环组帧, ISR 内不做任何阻塞操作。
- *    发送结果计入统计, 用 "stat" 指令查看(修 U06 的"发送失败不可见")。
+ * 5) 原 PID 上位机调参串口(USART3 @115200)已废弃:
+ *    USART3 改为 K230 视觉串口(9600)，PID 命令不再有物理通道。
+ *    此处保留空壳与统计，避免牵动 mode.c 上报路径。
  * ========================================================================== */
 static void app_pid_tx(const char *str)
 {
-    if (str == 0)
-        return;
-
-    if (HAL_UART_Transmit(&huart3, (uint8_t *)str, (uint16_t)strlen(str), 200U) == HAL_OK)
-        s_tx_ok_pid++;
-    else
-        s_tx_err_pid++;      /* 失败不重试、不刷屏, 只计数 */
+    (void)str; /* USART3 已改作 K230: 调试回显直接丢弃, 防止干扰 K230 通信 */
 }
 
-/* K230 串口(USART2)发送: 向 K230 下发目标库位等信息。
+/* K230 串口(USART3)发送: 向 K230 下发目标库位等信息。
  * 正式通信(K230_SERIAL_COMM=1): 真实发送; 模拟模式(0): 不发。 */
 static void app_k230_tx(const char *str)
 {
@@ -284,7 +277,7 @@ static void app_k230_tx(const char *str)
     if (str == 0)
         return;
 
-    if (HAL_UART_Transmit(&huart2, (uint8_t *)str, (uint16_t)strlen(str), 200U) == HAL_OK)
+    if (HAL_UART_Transmit(&huart3, (uint8_t *)str, (uint16_t)strlen(str), 200U) == HAL_OK)
         s_tx_ok_k230++;
     else
         s_tx_err_k230++;
@@ -809,9 +802,11 @@ static void app_control_init(void)
     rx_ring_init(&s_pid_ring, s_pid_ring_buf, (uint16_t)sizeof(s_pid_ring_buf));
     line_rx_init(&s_pid_rx, &s_pid_ring, s_pid_line, (uint16_t)sizeof(s_pid_line));
 
-    (void)HAL_UART_Receive_IT(&huart3, &s_pid_rx_byte, 1U);  /* 开始收上位机命令 */
+    /* USART3 = K230 视觉串口: 原上位机调参(PID)废弃, 不再监听行命令 */
+    (void)s_pid_rx_byte;   /* 保留声明避免未使用告警 */
+    (void)app_pid_rx_byte; /* 保留函数避免未使用告警 */
 #if K230_SERIAL_COMM
-    (void)HAL_UART_Receive_IT(&huart2, &s_k230_rx_byte, 1U); /* 正式开始收 K230 指令 */
+    (void)HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1U); /* 正式开始收 K230 指令 */
 #endif
 }
 
@@ -927,8 +922,8 @@ int main(void)
   MX_TIM9_Init();
   MX_TIM10_Init();
   MX_TIM12_Init();
-  MX_USART2_UART_Init();
-  MX_USART3_UART_Init();
+  /* MX_USART2_UART_Init(); */  /* USART2 已关闭: K230 通信改用 USART3 */
+  MX_USART3_UART_Init();          /* USART3 = K230 视觉串口(9600, 8N1) */
   /* USER CODE BEGIN 2 */
   app_drive_straight(); /* 上电初始化(模式1~6共用直行外设) */
   parking_init(app_parking_pause, app_parking_motor); /* 停车动作绑定驱动回调 */
@@ -1019,16 +1014,11 @@ void SystemClock_Config(void)
   */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART3)
-    {
-        app_pid_rx_byte(s_pid_rx_byte);
-        (void)HAL_UART_Receive_IT(&huart3, &s_pid_rx_byte, 1U);  /* 继续接收 */
-    }
 #if K230_SERIAL_COMM
-    else if (huart->Instance == USART2)
+    if (huart->Instance == USART3)   /* K230 视觉串口 */
     {
         mode_rx_k230_byte(s_k230_rx_byte);                       /* mode.c 也只入环 */
-        (void)HAL_UART_Receive_IT(&huart2, &s_k230_rx_byte, 1U);
+        (void)HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1U);
     }
 #endif
 }
@@ -1040,18 +1030,12 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
   */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART3)
-    {
-        s_rx_err_pid++;
-        huart->ErrorCode = HAL_UART_ERROR_NONE;
-        (void)HAL_UART_Receive_IT(&huart3, &s_pid_rx_byte, 1U);
-    }
 #if K230_SERIAL_COMM
-    else if (huart->Instance == USART2)
+    if (huart->Instance == USART3)   /* K230 视觉串口 */
     {
         s_rx_err_k230++;
         huart->ErrorCode = HAL_UART_ERROR_NONE;
-        (void)HAL_UART_Receive_IT(&huart2, &s_k230_rx_byte, 1U);
+        (void)HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1U);
     }
 #endif
 }
