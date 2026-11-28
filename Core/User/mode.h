@@ -65,4 +65,7 @@ void    mode_set_motor_enable(uint8_t on);
 /* 模式6: K230 库位信息中识别到的数字串(依次追加), 供 main.c OLED 打印 */
 const char *mode_get_k230_slot_text(void);
 
+/* 模式2: 点位采集结果 "1E 2F 3E"(E=空 F=禁), 判定后追加 "T<目标>", 供 OLED 打印 */
+const char *mode_get_mode2_slot_text(void);
+
 #endif /* MODE_H */

@@ -33,6 +33,11 @@ void Mixer_SetOuterBoost(float ratio);
 /* 总差分缩放系数：整体缩放转向力度（沿用原版 diff_scale） */
 void Mixer_SetDiffScale(float scale);
 
+/* 倒车差速反号：后退时四轮反转, 相同的差速会让纠偏方向反向(正反馈打转)。
+ * 置 1 后 Mixer_Apply 对转向差 total 取反, 使后退时角度环纠偏方向恢复正确；
+ * 前进时置 0(默认)。 */
+void Mixer_SetReverse(uint8_t rev);
+
 /* 执行一次混控：遍历注册表 -> 分类累加 -> 出左右指令(暂存内部) */
 void Mixer_Apply(void);
 

@@ -104,7 +104,7 @@ static uint8_t s_k230_slot_len = 0;
 #define MODE2_DRIVE1_MS        4500U  /* 模式2: 首段直行 4.5s (K230 采集库位信息) */
 #define MODE2_HOLD_MS          1000U  /* 模式2: 随行后停 1s (K230 下发库位信息并停止工作) */
 #define MODE2_BACK_MS          4500U  /* 模式2: 倒车 4.5s 回起点 */
-#define MODE2_INFO_TIMEOUT_MS  2000U  /* 模式2: 回起点后等待库位信息齐全的超时(超时后未收到点位按禁) */
+#define MODE2_INFO_TIMEOUT_MS  2000U  /* 模式2: 回起点后等待库位状态行(S:xxxxxx)齐全的超时; 超时直接失败报警, 不静默按禁 */
 #define MODE3_LAUNCH_DELAY_MS  500U   /* 模式3: 按下 KEY12 后延时 0.5s 再发车 */
 #define MODE3_PAUSE_MS         1500U  /* 模式3: 每次入库完成后停 1.5s 再出库  */
 #define MODE4_LAUNCH_DELAY_MS  500U   /* 模式4: 按下 KEY12 后延时 0.5s 再发车 */
@@ -353,70 +353,51 @@ static void mode_k230_collect_digits(const char *line)
     s_k230_slot_text[s_k230_slot_len] = '\0';
 }
 
-/* 模式2: 判定从 pos 起的文本是否以 UTF-8 关键字开头(禁/车/停/空) */
-static uint8_t mode2_text_at(const char *s, const char *kw)
-{
-    uint8_t i = 0;
-
-    while (kw[i] != '\0')
-    {
-        if (s[i] == '\0' || s[i] != kw[i])
-            return 0;
-        i++;
-    }
-    return 1;
-}
-
-/* 模式2: 从 K230 库位信息行中解析点位1/2/3 的 空/禁 状态(按实车协议调整关键词)。
- *   K230 行内通常形如 "1空 2禁 3空" / "P1禁停 P2有车 P3空"。
- *   "空" -> 空位(有数字); "禁/车/停" -> 有车或禁停, 统称禁。 */
+/* 模式2: 从 K230 库位状态行中解析点位1/2/3 的 空/禁 状态。
+ * 协议(见 K230_COMM_PROTOCOL.md): 行内出现连续恰好6个 '0'~'2' 字符,
+ * 顺序固定 A~F(点位1=A, 点位2=B, 点位3=C), 6位之后的是 D/E/F 不参与本模式。
+ *   '0' = 空位(可停)   '1' = 有模型车(禁停)   '2' = 锥桶(禁停)。
+ * 形如 "S:012000" / "S:212000" / "202000"。 */
 static void mode_k230_parse_slot_states(const char *line)
 {
     const char *p = line;
+    const char *seg = NULL;
+    uint8_t    n = 0;
 
+    if (!line)
+        return;
+
+    /* 扫描出第一个连续恰好6个 '0'~'2' 的片段 */
     while (*p)
     {
-        uint8_t     idx = 0xFF;
-        const char *q;
-
-        /* 识别点位标记: "1"~"3" 或 "P1"~"P3" */
-        if (*p >= '1' && *p <= '3')
+        if (*p >= '0' && *p <= '2')
         {
-            idx = (uint8_t)(*p - '1');
-            q   = p + 1;
+            seg = p;                      /* 可能是状态段起点, 暂记 */
+            n   = 0;
+            while (p[n] >= '0' && p[n] <= '2')
+                n++;
+            if (n >= 6)
+                break;                    /* 连续数字达到6位, 视为状态行 */
+            p += n;                       /* 不足6位: 跳过继续找 */
         }
-        else if ((*p == 'P' || *p == 'p') && p[1] >= '1' && p[1] <= '3')
+        else
         {
-            idx = (uint8_t)(p[1] - '1');
-            q   = p + 2;
+            seg = NULL;
+            n   = 0;
+            p++;
         }
+    }
+    if (n < 6)                            /* 整行未找到6位数字 -> 非状态行 */
+        return;
 
-        if (idx <= 2)
+    /* 取前3位 => 点位1/2/3(A/B/C); 0=空, 1/2=禁 */
+    {
+        uint8_t i;
+        for (i = 0; i < 3; i++)
         {
-            /* 跳过分隔符 */
-            while (*q == ' ' || *q == ':' || *q == ',' || *q == ';' ||
-                   *q == '/' || *q == '-' || *q == '\t' || *q == '\r' || *q == '\n')
-                q++;
-
-            /* 点位后面必须直接跟非 ASCII(中文)才视为有效标记, 避免 "12" 误伤 */
-            if ((uint8_t)*q >= 0x80)
-            {
-                /* 含禁/车/停 -> 禁; 含空 -> 空 */
-                if (mode2_text_at(q, "\xe7\xa6\x81") ||       /* 禁 */
-                    mode2_text_at(q, "\xe8\xbd\xa6") ||       /* 车 */
-                    mode2_text_at(q, "\xe5\x81\x9c"))         /* 停 */
-                {
-                    s_mode2_slot_st[idx] = 2;                 /* 禁 */
-                    s_mode2_slot_known  |= (uint8_t)(1U << idx);
-                }
-                else if (mode2_text_at(q, "\xe7\xa9\xba"))    /* 空 */
-                {
-                    s_mode2_slot_st[idx] = 1;                 /* 空 */
-                    s_mode2_slot_known  |= (uint8_t)(1U << idx);
-                }
-            }
+            s_mode2_slot_st[i] = (seg[i] == '0') ? 1U : 2U;
+            s_mode2_slot_known |= (uint8_t)(1U << i);
         }
-        p++;
     }
 }
 
@@ -725,6 +706,8 @@ void mode_sys_changed(uint8_t mode)
     s_k230_go   = 0;
     s_k230_go2  = 0;
 
+    Mixer_SetReverse(0);   /* 切模式: 差速极性复位(倒车残留标志不带到新模式) */
+
     /* 切换时有车在动则先安全停车, 避免松手急停/压线 */
     if (s_motor_enable)
     {
@@ -875,7 +858,7 @@ static void mode2_step(void)
             s_mode2_t0       = HAL_GetTick();
             mode_set_motor_enable(1);
             HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE);   /* 采集段: 模式6速度 */
             mode_pid_tx("MODE2 RUN1\r\n");
         }
         return;
@@ -902,9 +885,10 @@ static void mode2_step(void)
             s_mode2_t0    = HAL_GetTick();
             g_target_yaw  = 0;
             parking_set_drive_dir(0);           /* 反向: 倒车回起点 */
+            Mixer_SetReverse(1);                /* 倒车: 差速反号, 保证角度环纠偏方向正确 */
             mode_set_motor_enable(1);
             HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE);   /* 采集段: 模式6速度 */
         }
         return;
     }
@@ -914,6 +898,7 @@ static void mode2_step(void)
         if ((now - s_mode2_t0) >= MODE2_BACK_MS)
         {
             mode_car_halt();          /* 回到起点停车 */
+            Mixer_SetReverse(0);      /* 倒车结束: 差速恢复前进极性 */
             parking_set_drive_dir(1); /* 方向复位为前进 */
             mode_pid_tx("MODE2 DECIDE\r\n");
             s_mode2_phase = MODE2_PHASE_DECIDE;
@@ -927,16 +912,17 @@ static void mode2_step(void)
         uint8_t st[3];
         uint8_t i;
 
-        /* 等三个点位信息齐全; 超时后未收到的点位按"禁"处理 */
+        /* 等三个点位信息齐全;
+         * 超时仍未收齐 -> 直接失败停机(声光报警), 绝不静默按"禁"走错位。 */
         if ((s_mode2_slot_known != 0x07U) &&
             ((now - s_mode2_t0) >= MODE2_INFO_TIMEOUT_MS))
         {
-            for (i = 0; i < 3; i++)
-            {
-                if (!(s_mode2_slot_known & (1U << i)))
-                    s_mode2_slot_st[i] = 2U;      /* 未收到: 按禁 */
-            }
-            s_mode2_slot_known = 0x07U;
+            mode_pid_tx("MODE2 SLOT-ERR\r\n");
+            mode_alert_pause(MODE_ALERT_ON_MS);   /* 报警一次(蜂鸣+LED2) */
+            s_mode2_done    = 1;
+            s_mode2_running = 0;
+            mode_pid_tx("MODE2 FAIL\r\n");
+            return;
         }
 
         if (s_mode2_slot_known != 0x07U)
@@ -1323,4 +1309,32 @@ void mode_periodic(void)
 const char *mode_get_k230_slot_text(void)
 {
     return s_k230_slot_text;
+}
+
+/* 模式2: 供 main.c OLED 打印的点位采集结果(动态组装, 无多余内存)。
+ * 紧凑格式 "1E2F3E"(E=空 F=禁 ?=未收到), 判定目标后追加 "T<目标>1~4"。
+ * 未运行时返回空串, OLED 不会显示残留。 */
+const char *mode_get_mode2_slot_text(void)
+{
+    static char buf[12];
+    uint8_t i, p = 0;
+
+    if (!s_mode2_running)
+        return "";
+
+    for (i = 0; i < 3; i++)
+    {
+        buf[p++] = (char)('1' + i);
+        if ((s_mode2_slot_known & (1U << i)) != 0U)
+            buf[p++] = (s_mode2_slot_st[i] == 1U) ? 'E' : 'F';
+        else
+            buf[p++] = '?';
+    }
+    if (s_mode2_target >= 1U)
+    {
+        buf[p++] = 'T';
+        buf[p++] = (char)('0' + s_mode2_target);
+    }
+    buf[p] = '\0';
+    return buf;
 }

@@ -19,6 +19,7 @@
 static uint32_t  g_mix_base = MIXER_OUT_MIN;
 static float     g_diff_scale  = 1.0f;
 static float     g_outer_boost = 0.0f;
+static uint8_t   g_reverse     = 0;   /* 1: 倒车(差速反号) */
 
 static uint32_t  g_left_out  = 0;
 static uint32_t  g_right_out = 0;
@@ -28,6 +29,7 @@ void Mixer_Init(uint32_t base_speed)
     g_mix_base     = base_speed;
     g_diff_scale   = 1.0f;
     g_outer_boost  = 0.0f;
+    g_reverse      = 0;
     g_left_out     = 0;
     g_right_out    = 0;
 }
@@ -45,6 +47,11 @@ void Mixer_SetOuterBoost(float ratio)
 void Mixer_SetDiffScale(float scale)
 {
     g_diff_scale = scale;
+}
+
+void Mixer_SetReverse(uint8_t rev)
+{
+    g_reverse = (uint8_t)(rev ? 1U : 0U);
 }
 
 uint32_t Mixer_GetLeft(void)
@@ -87,6 +94,13 @@ void Mixer_Apply(void)
 
     /* 2. 对总转向差应用总缩放系数（原版 diff_scale） */
     total = (int32_t)((float)total * g_diff_scale);
+
+    /* 2.5 倒车差速反号：四轮反转倒车时, 同样的差速会产生方向相反的偏航,
+     * 若直接输出将把角度环纠偏变成正反馈(打转/走不直)。
+     * 对 total 取反后, left/right 的差速极性在后退运动下等效回前进时的
+     * 纠偏方向, 倒车即可走直线。 */
+    if (g_reverse)
+        total = -total;
 
     /* 3. 基础油门 = 配置基速 + 速度类环的偏移 */
     base = (int32_t)g_mix_base + speed_off;

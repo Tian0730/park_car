@@ -636,13 +636,16 @@ static void app_oled_periodic(void)
         default:                        OLED_ShowString(24, 6, (uint8_t *)"---", 8); break;
     }
 
-    /* 行6 右侧显示 KEY7 总控模式短名(0~6); 模式6 追加显示 K230 库位识别数字 */
+    /* 行6 右侧显示 KEY7 总控模式短名(0~6); 模式6 追加 K230 库位识别数字,
+     * 模式2 追加 K230 点位采集结果(1E2F3E + 目标点位 Tx) */
     {
         const char *txt = NULL;
         uint8_t xx = 12, j;
 
         if (KEY_GetSysMode() == KEY_SYS_MODE_6)
             txt = mode_get_k230_slot_text();
+        else if (KEY_GetSysMode() == KEY_SYS_MODE_2)
+            txt = mode_get_mode2_slot_text();
 
         for (i = 12; i < 21; i++)        /* 先清 9 字符块防残留 */
             OLED_ShowChar((uint8_t)(i * 6), 6, ' ', 8);
