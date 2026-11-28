@@ -310,8 +310,8 @@ void parking_reverse_exit(void)
     /* 入库的完全反向镜像：先走出入库最后一步(前进等时)，再顺时针逐一转回 */
     parking_drive_fwd(1000U);    /* 前进 1.0s (入库末段倒车的反向) */
     parking_spin_cw(60.0f);     /* 原地顺时针转 60° (镜像入库第3步) */
-    parking_drive_fwd(500U);     /* 前进 0.5s (入库第2步倒车的反向) */
-    parking_spin_cw(30.0f);     /* 原地顺时针转 30° (镜像入库第1步) */
+    parking_drive_fwd(400U);     /* 前进 0.4s (入库第2步倒车的反向) */
+    parking_spin_cw(33.0f);     /* 原地顺时针转 33° (镜像入库第1步) */
 }
 
 void parking_mode4_exit(void)
@@ -321,7 +321,7 @@ void parking_mode4_exit(void)
     parking_drive_back(1450U);   /* 倒车 1.45s 退出库位 */
     parking_spin_ccw(60.0f);    /* 原地逆时针转 60° */
     parking_drive_fwd(600U);     /* 前进 0.6s */
-    parking_spin_ccw(30.0f);    /* 原地逆时针再转 30° */
+    parking_spin_ccw(28.0f);    /* 原地逆时针再转 28° */
 }
 
 void parking_side_enter(void)
