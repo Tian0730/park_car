@@ -22,8 +22,8 @@
  */
 
 /* 直行基础油门 0~999(≈35% 占空比) */
-#define STRAIGHT_BASE      350U  /* 模式6(信息获取): 保持原样 */
-#define STRAIGHT_BASE_LOW  250U  /* 模式0~5 直行: 调低一档 */
+#define STRAIGHT_BASE      350  /* 模式6(信息获取): 保持原样 */
+#define STRAIGHT_BASE_LOW  250  /* 模式0~5 直行: 调低一档 */
 
 /* K230 视觉串口通信开关:
  *   1 = 正式通信: 启用 USART2 中断接收 + 行解析 + 库位信息下发(main.c 同开关)
@@ -34,14 +34,16 @@
 /* 角度环目标 yaw (°): 模式发车时锁定, main.c 主循环角度环取它作目标 */
 extern int32_t g_target_yaw;
 
-/* 驱动层原语类型: 电机写幅值 0~999 / 调试串口(USART3)写 / K230串口(USART2)写 */
+/* 驱动层原语类型: 电机写幅值 0~999 / 调试串口(USART3)写 / 原K230串口(USART3)写 /
+ * 新增K230串口(USART2)写(只发当前模式, 不发目标) */
 typedef void (*mode_motor_write_fn)(wheel_motor_t ch, uint32_t value);
 typedef void (*mode_tx_fn)(const char *str);
 
 /* 注入驱动层原语; 由 main() 在各模块初始化完成后调用一次 */
 void mode_init(mode_motor_write_fn motor_write,
                mode_tx_fn pid_tx,
-               mode_tx_fn k230_tx);
+               mode_tx_fn k230_tx,
+               mode_tx_fn k230_go_tx);
 
 /* 主循环节拍: 依次运行模式0~6 状态机 + K230 指令行解析 */
 void mode_periodic(void);

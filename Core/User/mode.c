@@ -30,9 +30,10 @@
  * 1) 驱动层注入的原语 + 电机总闸
  * ========================================================================== */
 
-static mode_motor_write_fn s_drv_motor   = 0;
-static mode_tx_fn          s_drv_pid_tx  = 0;
-static mode_tx_fn          s_drv_k230_tx = 0;
+static mode_motor_write_fn s_drv_motor     = 0;
+static mode_tx_fn          s_drv_pid_tx    = 0;
+static mode_tx_fn          s_drv_k230_tx   = 0;   /* 原K230(USART3)发送 */
+static mode_tx_fn          s_drv_k230_go_tx = 0;  /* 新增K230(USART2)发送 */
 
 static uint8_t s_motor_enable = 0;   /* 上电默认关闸, PWM 全部输出 0(安全) */
 
@@ -235,6 +236,18 @@ static void mode_k230_tx(const char *str)
 #else
     (void)str;
     (void)s_drv_k230_tx;   /* 模拟模式: 不发送, 只保留调试回显 */
+#endif
+}
+
+/* 向新增K230(USART2)发送: 只下发当前模式, 不下发目标(模式5专用) */
+static void mode_k230_go_tx(const char *str)
+{
+#if K230_SERIAL_COMM
+    if (s_drv_k230_go_tx)
+        s_drv_k230_go_tx(str);
+#else
+    (void)str;
+    (void)s_drv_k230_go_tx;   /* 模拟模式: 不发送 */
 #endif
 }
 
@@ -661,7 +674,7 @@ void mode_key_launch(uint8_t mode, uint8_t slot)
             mode_pid_tx("MODE4 ARM\r\n");
             break;
 
-        case KEY_SYS_MODE_5:   /* 模式5: 选目标编号 -> 只发K230, 等新增K230(USART2)GO后才发车 -> 倒车入库/出库 */
+        case KEY_SYS_MODE_5:   /* 模式5: 选目标编号 -> 发K230(原:模式+目标, 新:仅模式) -> 等新增K230(USART2)GO后发车 */
             s_mode5_running   = 1;
             s_mode5_launched  = 0;
             s_mode5_done      = 0;
@@ -669,7 +682,8 @@ void mode_key_launch(uint8_t mode, uint8_t slot)
             s_k230_go         = 0;
             s_k230_go2        = 0;
             s_mode5_launch_ms = HAL_GetTick();
-            mode_k230_send_target((uint8_t)KEY_GetSysMode(), (uint8_t)KEY_GetSlot());
+            mode_k230_send_target((uint8_t)KEY_GetSysMode(), (uint8_t)KEY_GetSlot()); /* 原K230(USART3): 模式+目标 */
+            mode_k230_go_tx("MODE5\r\n");                                             /* 新增K230(USART2): 仅当前模式 */
             mode_pid_tx("MODE5 ARM\r\n");
             break;
 
@@ -1326,11 +1340,13 @@ static void mode6_step(void)
 
 void mode_init(mode_motor_write_fn motor_write,
                mode_tx_fn pid_tx,
-               mode_tx_fn k230_tx)
+               mode_tx_fn k230_tx,
+               mode_tx_fn k230_go_tx)
 {
-    s_drv_motor   = motor_write;
-    s_drv_pid_tx  = pid_tx;
-    s_drv_k230_tx = k230_tx;
+    s_drv_motor      = motor_write;
+    s_drv_pid_tx     = pid_tx;
+    s_drv_k230_tx    = k230_tx;
+    s_drv_k230_go_tx = k230_go_tx;
 
 #if K230_SERIAL_COMM
     /* 原K230(USART3) 接收: 建环 + 组帧器(中断只入环) */

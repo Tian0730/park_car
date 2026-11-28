@@ -287,6 +287,23 @@ static void app_k230_tx(const char *str)
 #endif
 }
 
+/* 新增K230串口(USART2)发送: 只给新增K230下发当前模式, 不下发目标(模式5用)。
+ * 正式通信(K230_SERIAL_COMM=1): 真实发送; 模拟模式(0): 不发。 */
+static void app_k230_go_tx(const char *str)
+{
+#if K230_SERIAL_COMM
+    if (str == 0)
+        return;
+
+    if (HAL_UART_Transmit(&huart2, (uint8_t *)str, (uint16_t)strlen(str), 200U) == HAL_OK)
+        s_tx_ok_k230++;
+    else
+        s_tx_err_k230++;
+#else
+    (void)str;
+#endif
+}
+
 /* 中断里只入环: 组帧、解析全部留给主循环(U04) */
 static void app_pid_rx_byte(uint8_t byte)
 {
@@ -930,7 +947,7 @@ int main(void)
   app_drive_straight(); /* 上电初始化(模式1~6共用直行外设) */
   parking_init(app_parking_pause, app_parking_motor); /* 停车动作绑定驱动回调 */
   KEY_Init();                    /* 按键功能模块初始化(库位/方式/蜂鸣/数据) */
-  mode_init(app_motor_write, app_pid_tx, app_k230_tx); /* 向模式模块注入驱动原语 */
+  mode_init(app_motor_write, app_pid_tx, app_k230_tx, app_k230_go_tx); /* 向模式模块注入驱动原语 */
   KEY_BindLaunch(mode_key_launch);         /* 绑定 KEY12 发车动作(模式模块分发) */
   KEY_BindSysModeChange(mode_sys_changed); /* 绑定 KEY7 系统模式切换回调(模式模块) */
   /* USER CODE END 2 */
