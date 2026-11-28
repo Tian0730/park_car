@@ -92,27 +92,6 @@ static volatile uint8_t s_k230_go2   = 0;   /* 1: 收到新增K230(USART2)发车
 static char    s_k230_slot_text[16];
 static uint8_t s_k230_slot_len = 0;
 
-/* ---------------------------------------------------------------------------
- * 库位状态表(第四题用): K230 一次上报 6 个位置的状态, 顺序固定 A,B,C,D,E,F
- *   0 = 空位   1 = 停有车辆   2 = 禁停(锥桶)   0xFF = 未知(还没收到)
- * 收到一帧后 s_slot_info_valid=1, 之后一直保留(断电才清)。
- * 这样发车前就能知道所有位置能不能停, 不用开过去一个个看。
- * ------------------------------------------------------------------------- */
-#define K230_SLOT_NUM       6U
-#define K230_SLOT_UNKNOWN   0xFFU
-
-#define K230_ST_EMPTY   0U
-#define K230_ST_CAR     1U
-#define K230_ST_CONE    2U
-
-static uint8_t s_slot_state[K230_SLOT_NUM] =
-{
-    K230_SLOT_UNKNOWN, K230_SLOT_UNKNOWN, K230_SLOT_UNKNOWN,
-    K230_SLOT_UNKNOWN, K230_SLOT_UNKNOWN, K230_SLOT_UNKNOWN
-};
-static uint8_t s_slot_info_valid = 0;   /* 1 = 收到过完整的一帧状态 */
-static uint8_t s_slot_info_new   = 0;   /* 1 = 本次发车后又收到过新的一帧 */
-
 /* ============================================================================
  * 3) 各模式状态机变量
  * ========================================================================== */
@@ -122,10 +101,10 @@ static uint8_t s_slot_info_new   = 0;   /* 1 = 本次发车后又收到过新的
 #define MODE1_LAUNCH_DELAY_MS  500U   /* 模式1: 按下 KEY12 后延时 0.5s 再发车 */
 #define MODE1_PAUSE_MS         1500U  /* 模式1: 侧方入库完成后停 1.5s 再出库  */
 #define MODE2_LAUNCH_DELAY_MS  500U   /* 模式2: 按下 KEY12 后延时 0.5s 再发车 */
-#define MODE2_INFO_TIMEOUT_MS  3000U  /* 模式2: 等 K230 库位状态的最长时间 */
-#define MODE2_ALARM_MS          800U  /* 模式2: 目标禁停时的声光报警时长 */
-#define MODE2_DRIVE_TIMEOUT_MS 15000U /* 模式2: 直行等 STOP 的安全超时(防撞墙) */
-#define MODE2_SEND_FINAL          1   /* 模式2: 最终泊位与所选不同时, 是否再发一次给 K230 */
+#define MODE2_DRIVE1_MS        4500U  /* 模式2: 首段直行 4.5s (K230 采集库位信息) */
+#define MODE2_HOLD_MS          1000U  /* 模式2: 随行后停 1s (K230 下发库位信息并停止工作) */
+#define MODE2_BACK_MS          4500U  /* 模式2: 倒车 4.5s 回起点 */
+#define MODE2_INFO_TIMEOUT_MS  2000U  /* 模式2: 回起点后等待库位信息齐全的超时(超时后未收到点位按禁) */
 #define MODE3_LAUNCH_DELAY_MS  500U   /* 模式3: 按下 KEY12 后延时 0.5s 再发车 */
 #define MODE3_PAUSE_MS         1500U  /* 模式3: 每次入库完成后停 1.5s 再出库  */
 #define MODE4_LAUNCH_DELAY_MS  500U   /* 模式4: 按下 KEY12 后延时 0.5s 再发车 */
@@ -135,6 +114,15 @@ static uint8_t s_slot_info_new   = 0;   /* 1 = 本次发车后又收到过新的
 #define MODE6_ALARM_MS         1000U  /* 模式6: 最后停车后的声光提示(蜂鸣器鸣1s, LED2亮) */
 #define MODE_ALERT_ON_MS        250U  /* 停车过程声光提示: 单次鸣响时长 */
 #define MODE_PARK_ALERT_MS     1000U  /* 停车过程声光提示: 泊入前/出库后的停顿总时长 */
+
+typedef enum
+{
+    MODE2_PHASE_DRIVE1 = 0,   /* 模式2: 首段直行4.5s, K230采集库位信息 */
+    MODE2_PHASE_HOLD,         /* 模式2: 停1s, K230下发库位信息并停止工作 */
+    MODE2_PHASE_BACK,         /* 模式2: 倒车4.5s回起点 */
+    MODE2_PHASE_DECIDE,       /* 模式2: 判定目标点位(信息齐全或超时) */
+    MODE2_PHASE_DRIVE2        /* 模式2: 再发车直行, 等K230停车指令后入库 */
+} mode2_phase_t;
 
 typedef enum
 {
@@ -154,34 +142,18 @@ static volatile uint8_t s_mode1_launched = 0;
 static volatile uint8_t s_mode1_done     = 0;
 static uint32_t  s_mode1_launch_ms = 0;
 
-/* 模式2 = 第四题: 选目标(A/B/C) -> 读 K230 库位状态 -> 就近空位决策
- *         -> 目标禁停则声光报警 -> 直行 -> 收 STOP 停 -> 倒车/侧方入库 -> 结束
- *   就近优先序(见 s_mode2_prio):
- *     目标 A: A B C D E F
- *     目标 B: B A C D E F
- *     目标 C: C B A D E F
- *   即"本区按离目标由近到远, 再去侧方区从 D 起由近到远"。 */
+/* 模式2 = 发车直行4.5s(K230采集)->停1s收信息->倒车4.5s回起点->判目标点位->
+ *  发目标给K230并提示开始->再发车->收STOP停->按目标选倒车入库/侧方停车 */
 static volatile uint8_t s_mode2_running  = 0;
 static volatile uint8_t s_mode2_launched = 0;
 static volatile uint8_t s_mode2_done     = 0;
 static uint32_t  s_mode2_launch_ms = 0;   /* 0.5s 延时基准 */
-static uint32_t  s_mode2_run_ms    = 0;   /* 直行计时(模拟模式用) */
-
-typedef enum
-{
-    MODE2_ST_IDLE = 0,    /* 未启动 */
-    MODE2_ST_ARM,         /* 按下 KEY12 后的 0.5s 延时 */
-    MODE2_ST_WAIT_INFO,   /* 等 K230 的库位状态行(超时则退回"直接去目标位") */
-    MODE2_ST_ALARM,       /* 目标禁停: 声光报警保持 */
-    MODE2_ST_DRIVE,       /* 直行, 等 K230 STOP */
-    MODE2_ST_PARK,        /* 停车并执行入库(阻塞原语) */
-    MODE2_ST_DONE
-} mode2_state_t;
-
-static mode2_state_t s_mode2_state  = MODE2_ST_IDLE;
-static uint8_t  s_mode2_target = 0;   /* 用户选的目标位置 0/1/2 = A/B/C */
-static uint8_t  s_mode2_final  = 0;   /* 决策后的实际泊位 0~5 = A~F */
-static uint32_t s_mode2_t0     = 0;   /* 状态计时基准 */
+static mode2_phase_t s_mode2_phase   = MODE2_PHASE_DRIVE1;
+static uint32_t  s_mode2_t0          = 0;   /* 当前阶段计时基准 */
+static uint8_t   s_mode2_input       = 1;   /* 用户输入(1~3, KEY_GetSlot()+1) */
+static uint8_t   s_mode2_target      = 0;   /* 判定的目标点位 1~4 */
+static uint8_t   s_mode2_slot_known  = 0;   /* 已收到的点位状态位图 bit0~2 */
+static uint8_t   s_mode2_slot_st[3]  = {0,0,0}; /* 点位1/2/3: 1=空 2=禁 0=未知 */
 
 /* 模式3 = 编号1->11确认->编号2 -> 延时0.5s发车 -> 第一次倒车入库/出库 -> 第二次侧方入库/出库 */
 static volatile uint8_t s_mode3_running  = 0;
@@ -368,51 +340,6 @@ void mode_rx_k230_go_byte(uint8_t byte)
     rx_ring_push(&s_k230_go_ring, byte);
 }
 
-/* 第四题: 解析 K230 上报的库位状态行。
- * 协议(可按 K230 端调整): 行内出现连续 6 个 '0'~'2' 字符, 依次代表 A~F:
- *     0 = 空位   1 = 停有车辆   2 = 禁停(锥桶)
- * 例: "S:012012" 或直接 "012012"  -> A空 B车 C禁停 D空 E车 F禁停
- * 只认"恰好 6 个"的连续串, 所以模式6的编号串(1~6 的排列, 必含 3~6)不会误判。
- * 返回 1 = 本行是状态行(状态表已更新)。 */
-static uint8_t mode_k230_parse_slot_states(const char *line)
-{
-    const char *p = line;
-
-    if (!line)
-        return 0;
-
-    while (*p != '\0')
-    {
-        if ((*p >= '0') && (*p <= '2'))
-        {
-            const char *q = p;
-            uint8_t n = 0;
-
-            while ((q[n] >= '0') && (q[n] <= '2'))
-                n++;
-
-            if (n == K230_SLOT_NUM)
-            {
-                uint8_t i;
-
-                for (i = 0; i < K230_SLOT_NUM; i++)
-                    s_slot_state[i] = (uint8_t)(p[i] - '0');
-
-                s_slot_info_valid = 1;
-                s_slot_info_new   = 1;
-                return 1;
-            }
-
-            p = q + n;                 /* 跳过这串: n>=1 保证游标前进(原写法 p=q 是死循环) */
-        }
-        else
-        {
-            p++;
-        }
-    }
-    return 0;
-}
-
 /* 模式6: 从 K230 库位信息行中依次提取数字字符, 追加到 OLED 打印缓冲 */
 static void mode_k230_collect_digits(const char *line)
 {    const char *p = line;
@@ -424,6 +351,73 @@ static void mode_k230_collect_digits(const char *line)
         p++;
     }
     s_k230_slot_text[s_k230_slot_len] = '\0';
+}
+
+/* 模式2: 判定从 pos 起的文本是否以 UTF-8 关键字开头(禁/车/停/空) */
+static uint8_t mode2_text_at(const char *s, const char *kw)
+{
+    uint8_t i = 0;
+
+    while (kw[i] != '\0')
+    {
+        if (s[i] == '\0' || s[i] != kw[i])
+            return 0;
+        i++;
+    }
+    return 1;
+}
+
+/* 模式2: 从 K230 库位信息行中解析点位1/2/3 的 空/禁 状态(按实车协议调整关键词)。
+ *   K230 行内通常形如 "1空 2禁 3空" / "P1禁停 P2有车 P3空"。
+ *   "空" -> 空位(有数字); "禁/车/停" -> 有车或禁停, 统称禁。 */
+static void mode_k230_parse_slot_states(const char *line)
+{
+    const char *p = line;
+
+    while (*p)
+    {
+        uint8_t     idx = 0xFF;
+        const char *q;
+
+        /* 识别点位标记: "1"~"3" 或 "P1"~"P3" */
+        if (*p >= '1' && *p <= '3')
+        {
+            idx = (uint8_t)(*p - '1');
+            q   = p + 1;
+        }
+        else if ((*p == 'P' || *p == 'p') && p[1] >= '1' && p[1] <= '3')
+        {
+            idx = (uint8_t)(p[1] - '1');
+            q   = p + 2;
+        }
+
+        if (idx <= 2)
+        {
+            /* 跳过分隔符 */
+            while (*q == ' ' || *q == ':' || *q == ',' || *q == ';' ||
+                   *q == '/' || *q == '-' || *q == '\t' || *q == '\r' || *q == '\n')
+                q++;
+
+            /* 点位后面必须直接跟非 ASCII(中文)才视为有效标记, 避免 "12" 误伤 */
+            if ((uint8_t)*q >= 0x80)
+            {
+                /* 含禁/车/停 -> 禁; 含空 -> 空 */
+                if (mode2_text_at(q, "\xe7\xa6\x81") ||       /* 禁 */
+                    mode2_text_at(q, "\xe8\xbd\xa6") ||       /* 车 */
+                    mode2_text_at(q, "\xe5\x81\x9c"))         /* 停 */
+                {
+                    s_mode2_slot_st[idx] = 2;                 /* 禁 */
+                    s_mode2_slot_known  |= (uint8_t)(1U << idx);
+                }
+                else if (mode2_text_at(q, "\xe7\xa9\xba"))    /* 空 */
+                {
+                    s_mode2_slot_st[idx] = 1;                 /* 空 */
+                    s_mode2_slot_known  |= (uint8_t)(1U << idx);
+                }
+            }
+        }
+        p++;
+    }
 }
 
 /* K230 一行指令解析: 逐词匹配 GO/STOP 关键字(避免 "GO" 误伤 "STOP"),
@@ -465,17 +459,10 @@ static void mode_k230_parse_line(const char *line)
             return;
     }
 
-    /* 非指令行: 先看是不是"库位状态行"(第四题), 是则更新状态表并结束 */
-    if (mode_k230_parse_slot_states(line))
-    {
-        mode_pid_tx("K230 STATES ");
-        mode_pid_tx(line);
-        mode_pid_tx("\r\n");
-        return;
-    }
-
-    /* 否则视为库位信息(编号), 模式6收集其中识别到的数字 */
+    /* 非指令行: 收集库位信息中的数字(模式6), 并回显到调试串口 */
     mode_k230_collect_digits(line);
+    if (s_mode2_running)
+        mode_k230_parse_slot_states(line);   /* 模式2: 解析点位1/2/3 空/禁 状态 */
     mode_pid_tx("K230 SLOT ");
     mode_pid_tx(line);
     mode_pid_tx("\r\n");
@@ -548,20 +535,43 @@ static void mode_k230_send_go(void){
     mode_pid_tx("K230 SEND GO\r\n");
 }
 
-/* 模式2(第四题): 把位置代号发给 K230。
- * 协议: 单个字母 + 换行, 即 "A\r\n" / "B\r\n" / "C\r\n"(按 K230 端定义可改)。
- * pos: 0~5 -> A~F */
-static void mode_k230_send_pos(uint8_t pos)
+/* 模式2: 把判定的目标点位(1~4)发给 K230(格式与 TARGET 一致, 点位即编号) */
+static void mode2_send_target(void)
 {
-    char line[8];
+    char line[32];
 
-    if (pos > 5U)
-        pos = 5U;
-
-    snprintf(line, sizeof(line), "%c\r\n", (char)('A' + pos));
+    snprintf(line, sizeof(line), "TARGET:2:%d\r\n", (int)s_mode2_target);
     mode_k230_tx(line);
-    mode_pid_tx("K230 SEND ");
+    mode_pid_tx("MODE2 TARGET ");
     mode_pid_tx(line);
+}
+
+/* 模式2: 用户输入(1~3) + 点位1/2/3 空/禁状态 -> 目标点位 1~4。
+ * 判定表(有车/禁停统称禁, 空位有空):
+ *   输入1: 1空->1; 1禁2空->2; 1禁2禁3空->3; 1禁2禁3禁->4
+ *   输入2: 1空2禁->1; 2空->2; 1禁2禁3空->3; 其余->4
+ *   输入3: 1空2禁3禁->1; 2空3禁->2; 3空->3; 其余->4 */
+static uint8_t mode2_pick_target(uint8_t input, uint8_t st1, uint8_t st2, uint8_t st3)
+{
+    if (input == 1)
+    {
+        if (st1 == 1) return 1;            /* 1空 */
+        if (st2 == 1) return 2;            /* 1禁2空 */
+        if (st3 == 1) return 3;            /* 1禁2禁3空 */
+        return 4;                          /* 1禁2禁3禁 */
+    }
+    if (input == 2)
+    {
+        if (st2 == 1) return 2;            /* 2空(兼容1空2空/1禁2空) */
+        if (st1 == 1) return 1;            /* 1空2禁(3空或禁) */
+        if (st3 == 1) return 3;            /* 1禁2禁3空 */
+        return 4;                          /* 1禁2禁3禁 */
+    }
+    /* 输入3 */
+    if (st3 == 1) return 3;                /* 3空(兼容各组合) */
+    if (st2 == 1) return 2;                /* 2空3禁(1空/1禁) */
+    if (st1 == 1) return 1;                /* 1空2禁3禁 */
+    return 4;                              /* 1禁2禁3禁 */
 }
 
 /* ============================================================================
@@ -607,50 +617,23 @@ void mode_key_launch(uint8_t mode, uint8_t slot)
             mode_pid_tx("MODE1 ARM\r\n");
             break;
 
-        case KEY_SYS_MODE_2:   /* 模式2(第四题): 选目标 A/B/C -> 发位置代号 -> 读状态 -> 就近泊车 */
-        {
-            uint8_t slot = (uint8_t)KEY_GetSlot();
-
-            /* 第四题目标是位置代号 A/B/C(对应按键 1/2/3); 选 4~6 视为无效, 不启动 */
-            if (slot > 2U)
-            {
-                s_mode2_running = 0;
-                mode_pid_tx("MODE2 TARGET A/B/C ONLY\r\n");
-                break;
-            }
-
+        case KEY_SYS_MODE_2:   /* 模式2: 选目标编号(数字1~3) -> 发K230 -> 延时0.5s发车 */
             s_mode2_running   = 1;
             s_mode2_launched  = 0;
             s_mode2_done      = 0;
-            s_mode2_target    = slot;      /* 0/1/2 = A/B/C */
-            s_mode2_final     = slot;
-            s_mode2_state     = MODE2_ST_ARM;
-            s_mode2_launch_ms = HAL_GetTick();
+            s_mode2_phase     = MODE2_PHASE_DRIVE1;
+            s_mode2_t0        = 0;
+            s_mode2_input     = (uint8_t)(KEY_GetSlot() + 1U);   /* 输入 1~3 */
+            s_mode2_target    = 0;
+            s_mode2_slot_known = 0;
+            s_mode2_slot_st[0] = 0;
+            s_mode2_slot_st[1] = 0;
+            s_mode2_slot_st[2] = 0;
             s_k230_stop       = 0;
-            s_slot_info_new   = 0;         /* 只认发车之后收到的状态帧(旧的做兜底) */
-
-#if !K230_SERIAL_COMM
-            /* 模拟模式(无 K230): 给一份固定状态方便走通流程。
-             * 想测"目标禁停改泊", 把目标位改成 K230_ST_CONE 即可, 例如:
-             *   s_slot_state[0] = K230_ST_CONE;   // A 禁停
-             *   s_slot_state[1] = K230_ST_CONE;   // B 禁停  -> 会改去 C */
-            s_slot_state[0] = K230_ST_EMPTY;
-            s_slot_state[1] = K230_ST_EMPTY;
-            s_slot_state[2] = K230_ST_EMPTY;
-            s_slot_state[3] = K230_ST_EMPTY;
-            s_slot_state[4] = K230_ST_EMPTY;
-            s_slot_state[5] = K230_ST_EMPTY;
-            s_slot_info_valid = 1;
-            s_slot_info_new   = 1;
-#endif
-
-            /* 告知 K230 当前是模式2(字母位置协议), 再发初始目标 A/B/C */
-            mode_k230_tx("MODE2\r\n");
-            mode_pid_tx("K230 SEND MODE2\r\n");
-            mode_k230_send_pos(slot);      /* 按键 1->A, 2->B, 3->C, 原样发给 K230 */
+            s_mode2_launch_ms = HAL_GetTick();
+            mode_k230_send_target((uint8_t)KEY_GetSysMode(), (uint8_t)KEY_GetSlot()); /* TARGET:2:<编号1~3> */
             mode_pid_tx("MODE2 ARM\r\n");
             break;
-        }
 
         case KEY_SYS_MODE_3:   /* 模式3: 编号1(11确认)->编号2 -> 发2个K230 -> 延时发车 -> 双次入库/出库 */
             s_mode3_running   = 1;
@@ -720,7 +703,6 @@ void mode_sys_changed(uint8_t mode)
     s_mode2_running  = 0;
     s_mode2_launched = 0;
     s_mode2_done     = 0;
-    s_mode2_state    = MODE2_ST_IDLE;   /* 模式2: 状态机回空闲 */
     mode_alert(0);                      /* 切模式: 关掉可能还在响的报警声光 */
 
     s_mode3_running  = 0;
@@ -873,52 +855,8 @@ static void mode1_step(void)
     }
 }
 
-/* ---- 模式2(第四题): 目标禁停时就近改泊 ------------------------------------
- * 就近优先序(与原需求表一致): 先本区按"离目标由近到远", 再外侧从 D 起
- *   目标 A -> A B C D
- *   目标 B -> B A C D      (A/C 等距, 取序号小的 A)
- *   目标 C -> C B A D
- * ABC 全部禁停时直接去 D(场地图保证 D 必为空位), 不涉及 E/F。
- * ------------------------------------------------------------------------- */
-static const uint8_t s_mode2_prio[3][6] =
-{
-    { 0U, 1U, 2U, 3U, 3U, 3U },
-    { 1U, 0U, 2U, 3U, 3U, 3U },
-    { 2U, 1U, 0U, 3U, 3U, 3U }
-};
-
-/* 按优先序找第一个空位(状态 0)。找不到返回 0xFF */
-static uint8_t mode2_find_empty(uint8_t target)
-{
-    uint8_t i;
-
-    if (target > 2U)
-        target = 2U;
-
-    for (i = 0; i < K230_SLOT_NUM; i++)
-    {
-        uint8_t pos = s_mode2_prio[target][i];
-
-        if (s_slot_state[pos] == K230_ST_EMPTY)
-            return pos;
-    }
-    return 0xFFU;
-}
-
-/* 决策完成后统一"开闸发车"的动作, 报警前后两处共用 */
-static void mode2_start_drive(void)
-{
-    g_target_yaw = 0;
-    parking_set_drive_dir(1);
-    mode_set_motor_enable(1);
-    HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-    Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
-    s_mode2_run_ms = HAL_GetTick();
-    s_mode2_state  = MODE2_ST_DRIVE;
-    mode_pid_tx("MODE2 RUN\r\n");
-}
-
-/* ---- 模式2: 选目标(A/B/C) -> 读库位状态 -> 就近决策 -> 直行 -> STOP -> 入库 ---- */
+/* ---- 模式2: 发车直行4.5s(K230采集)->停1s收信息->倒车4.5s回起点->判定目标点位->
+ *   发目标给K230并提示开始->再发车->收STOP停->目标1/2/3倒车入库 / 4侧方停车 ---- */
 static void mode2_step(void)
 {
     uint32_t now = HAL_GetTick();
@@ -926,146 +864,131 @@ static void mode2_step(void)
     if (!s_mode2_running)
         return;
 
-    switch (s_mode2_state)
+    if (!s_mode2_launched)   /* ---- 启动延时后首段发车直行 ---- */
     {
-        case MODE2_ST_ARM:
-            if ((now - s_mode2_launch_ms) >= MODE2_LAUNCH_DELAY_MS)
-            {
-                s_mode2_launched = 1;
-                s_mode2_t0       = now;
-                s_mode2_state    = MODE2_ST_WAIT_INFO;
-                mode_pid_tx("MODE2 WAIT INFO\r\n");
-            }
-            break;
-
-        case MODE2_ST_WAIT_INFO:
+        if ((now - s_mode2_launch_ms) >= MODE2_LAUNCH_DELAY_MS)
         {
-            uint8_t need_alarm = 0;
-            uint8_t have_info  = 0;
+            g_target_yaw = 0;
+            parking_set_drive_dir(1);
+            s_mode2_launched = 1;
+            s_mode2_phase    = MODE2_PHASE_DRIVE1;
+            s_mode2_t0       = HAL_GetTick();
+            mode_set_motor_enable(1);
+            HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
+            mode_pid_tx("MODE2 RUN1\r\n");
+        }
+        return;
+    }
 
-            if (s_slot_info_new != 0U)
+    if (s_mode2_phase == MODE2_PHASE_DRIVE1)   /* ---- 首段直行 4.5s, K230采集库位信息 ---- */
+    {
+        if ((now - s_mode2_t0) >= MODE2_DRIVE1_MS)
+        {
+            mode_car_halt();          /* 直行结束停车 */
+            mode_pid_tx("MODE2 HOLD\r\n");
+            s_mode2_phase = MODE2_PHASE_HOLD;
+            s_mode2_t0    = HAL_GetTick();
+        }
+        return;
+    }
+
+    if (s_mode2_phase == MODE2_PHASE_HOLD)     /* ---- 停 1s: K230下发库位信息并停止工作 ---- */
+    {
+        if ((now - s_mode2_t0) >= MODE2_HOLD_MS)
+        {
+            mode_pid_tx("MODE2 BACK\r\n");
+            s_mode2_phase = MODE2_PHASE_BACK;
+            s_mode2_t0    = HAL_GetTick();
+            g_target_yaw  = 0;
+            parking_set_drive_dir(0);           /* 反向: 倒车回起点 */
+            mode_set_motor_enable(1);
+            HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
+        }
+        return;
+    }
+
+    if (s_mode2_phase == MODE2_PHASE_BACK)     /* ---- 倒车 4.5s 回起点 ---- */
+    {
+        if ((now - s_mode2_t0) >= MODE2_BACK_MS)
+        {
+            mode_car_halt();          /* 回到起点停车 */
+            parking_set_drive_dir(1); /* 方向复位为前进 */
+            mode_pid_tx("MODE2 DECIDE\r\n");
+            s_mode2_phase = MODE2_PHASE_DECIDE;
+            s_mode2_t0    = HAL_GetTick();
+        }
+        return;
+    }
+
+    if (s_mode2_phase == MODE2_PHASE_DECIDE)   /* ---- 判定目标点位 ---- */
+    {
+        uint8_t st[3];
+        uint8_t i;
+
+        /* 等三个点位信息齐全; 超时后未收到的点位按"禁"处理 */
+        if ((s_mode2_slot_known != 0x07U) &&
+            ((now - s_mode2_t0) >= MODE2_INFO_TIMEOUT_MS))
+        {
+            for (i = 0; i < 3; i++)
             {
-                have_info = 1;                  /* 发车后收到的新状态 */
+                if (!(s_mode2_slot_known & (1U << i)))
+                    s_mode2_slot_st[i] = 2U;      /* 未收到: 按禁 */
             }
-            else if ((now - s_mode2_t0) >= MODE2_INFO_TIMEOUT_MS)
-            {
-                if (s_slot_info_valid != 0U)
-                {
-                    have_info = 1;              /* 超时: 用上次缓存兜底(可能过时) */
-                    mode_pid_tx("MODE2 STALE\r\n");
-                }
-                else
-                {
-                    mode_pid_tx("MODE2 NO INFO\r\n");  /* 完全没数据: 直接去目标位 */
-                }
-            }
-            else
-            {
-                return;                          /* 继续等 */
-            }
-
-            if (have_info != 0U)
-            {
-                uint8_t pos = mode2_find_empty(s_mode2_target);
-
-                if (pos == 0xFFU)
-                {
-                    /* 规则保证至少有一个空位; 万一没有就回退到目标位 */
-                    mode_pid_tx("MODE2 NO EMPTY\r\n");
-                    pos = s_mode2_target;
-                }
-
-                if (pos != s_mode2_target)
-                    mode_pid_tx("MODE2 MOVE\r\n");
-
-                /* 目标位非空(有模型车/锥桶) -> 声光报警(Q4 要求) */
-                if (s_slot_state[s_mode2_target] != K230_ST_EMPTY)
-                    need_alarm = 1;
-
-                s_mode2_final = pos;
-            }
-            else
-            {
-                s_mode2_final = s_mode2_target;
-            }
-
-            if (need_alarm)
-            {
-                mode_alert(1);
-                s_mode2_t0    = now;
-                s_mode2_state = MODE2_ST_ALARM;
-                mode_pid_tx("MODE2 ALARM\r\n");
-            }
-            else
-            {
-                /* 最终泊位与所选不同 -> 通知 K230 改去那里 */
-                if ((s_mode2_final != s_mode2_target) && (MODE2_SEND_FINAL != 0))
-                    mode_k230_send_pos(s_mode2_final);
-
-                mode2_start_drive();
-            }
-            break;
+            s_mode2_slot_known = 0x07U;
         }
 
-        case MODE2_ST_ALARM:
-            if ((now - s_mode2_t0) >= MODE2_ALARM_MS)
-            {
-                mode_alert(0);
+        if (s_mode2_slot_known != 0x07U)
+            return;                             /* 信息未齐, 继续等待 */
 
-                if ((s_mode2_final != s_mode2_target) && (MODE2_SEND_FINAL != 0))
-                    mode_k230_send_pos(s_mode2_final);
+        /* 按 输入(1~3)+点位状态 判定目标点位 1~4 */
+        for (i = 0; i < 3; i++)
+            st[i] = s_mode2_slot_st[i];
+        s_mode2_target = mode2_pick_target(s_mode2_input, st[0], st[1], st[2]);
+        mode2_send_target();                    /* 目标点位发给K230 */
+        mode_k230_send_go();                    /* 提示K230开始工作 */
 
-                mode2_start_drive();
-            }
-            break;
-
-        case MODE2_ST_DRIVE:
 #if !K230_SERIAL_COMM
-            /* 模拟: 发车后固定延时视为收到 STOP */
-            if ((now - s_mode2_run_ms) >= K230_SIM_STOP_MS)
-                s_k230_stop = 1;
+        s_mode2_t0 = HAL_GetTick();             /* 模拟停车指令计时基准 */
 #endif
-            if (s_k230_stop)
-            {
-                s_k230_stop = 0;
-                mode_car_halt();
-                mode_pid_tx("MODE2 PARK\r\n");
-                s_mode2_state = MODE2_ST_PARK;
-            }
-            else if ((now - s_mode2_run_ms) >= MODE2_DRIVE_TIMEOUT_MS)
-            {
-                /* 安全兜底: K230 一直不给 STOP 也不能一直往前开 */
-                mode_car_halt();
-                mode_pid_tx("MODE2 TIMEOUT\r\n");
-                s_mode2_done    = 1;
-                s_mode2_running = 0;
-                s_mode2_state   = MODE2_ST_DONE;
-            }
-            break;
+        /* 再次发车直行, 等 K230 停车指令 */
+        s_mode2_phase = MODE2_PHASE_DRIVE2;
+        g_target_yaw  = 0;
+        s_k230_stop   = 0;
+        parking_set_drive_dir(1);
+        mode_set_motor_enable(1);
+        HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
+        Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
+        mode_pid_tx("MODE2 RUN2\r\n");
+        return;
+    }
 
-        case MODE2_ST_PARK:
-            /* 位置 A~C = 倒车库 -> 倒车入库;  D~F = 侧方库 -> 侧方入库 */
-            mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
+    /* ---- 再发车直行: 等停车指令 ---- */
+#if !K230_SERIAL_COMM
+    if ((now - s_mode2_t0) >= K230_SIM_STOP_MS)
+        s_k230_stop = 1;
+#endif
+    if (s_k230_stop)
+    {
+        s_k230_stop = 0;
+        mode_car_halt();            /* 停车 */
+        mode_pid_tx("MODE2 PARK\r\n");
 
-            mode_set_motor_enable(1);
-            if (s_mode2_final <= 2U)
-                parking_reverse_enter();
-            else
-                parking_side_enter();
-            mode_car_halt();
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
 
-            mode_alert_parked(MODE_PARK_ALERT_MS);  /* 停稳后: 指示灯亮1s + 鸣响一次 */
+        mode_set_motor_enable(1);
+        if (s_mode2_target == 4U)
+            parking_side_enter();     /* 目标点位4: 侧方停车 */
+        else
+            parking_reverse_enter();  /* 目标点位1/2/3: 倒车入库 */
+        mode_car_halt();
 
-            s_mode2_done    = 1;
-            s_mode2_running = 0;
-            s_mode2_state   = MODE2_ST_DONE;
-            mode_pid_tx("MODE2 DONE\r\n");
-            break;
+        mode_alert_parked(MODE_PARK_ALERT_MS);  /* 停稳后: 指示灯亮1s + 鸣响一次 */
 
-        case MODE2_ST_DONE:
-        case MODE2_ST_IDLE:
-        default:
-            break;
+        s_mode2_done    = 1;
+        s_mode2_running = 0;
+        mode_pid_tx("MODE2 DONE\r\n");
     }
 }
 
