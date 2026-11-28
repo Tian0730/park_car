@@ -69,10 +69,23 @@ static line_rx_t s_k230_rx =
     &s_k230_ring, s_k230_line, (uint16_t)K230_LINE_MAX, 0U, 0U, 0U, 0U
 };
 
+/* ---- 新增K230(USART2): 只负责回传"发车指令"(GO), 与原K230(USART3)各用各的环 ---- */
+static uint8_t   s_k230_go_buf[128];   /* ISR 写入, 主循环读出 */
+static rx_ring_t s_k230_go_ring =
+{
+    s_k230_go_buf, (uint16_t)sizeof(s_k230_go_buf), 0U, 0U, 0U
+};
+static char      s_k230_go_line[K230_LINE_MAX];
+static line_rx_t s_k230_go_rx =
+{
+    &s_k230_go_ring, s_k230_go_line, (uint16_t)K230_LINE_MAX, 0U, 0U, 0U, 0U
+};
+
 #endif /* K230 串口收发 */
 
-static volatile uint8_t s_k230_stop  = 0;   /* 1: 收到 K230 停车指令(或模拟延时到) */
-static volatile uint8_t s_k230_go    = 0;   /* 1: 收到 K230 发车指令(或模拟延时到) */
+static volatile uint8_t s_k230_stop  = 0;   /* 1: 收到 K230(USART3)停车指令(或模拟延时到) */
+static volatile uint8_t s_k230_go    = 0;   /* 1: 收到 K230(USART3)发车指令(或模拟延时到) */
+static volatile uint8_t s_k230_go2   = 0;   /* 1: 收到新增K230(USART2)发车指令(模式5用) */
 
 /* 模式6: K230 发来的库位信息中识别到的数字, 依次追加, 停车后供 OLED 打印 */
 static char    s_k230_slot_text[16];
@@ -118,6 +131,9 @@ static uint8_t s_slot_info_new   = 0;   /* 1 = 本次发车后又收到过新的
 #define MODE5_LAUNCH_DELAY_MS  500U   /* 模式5: 按下 KEY12 后不发车等 K230 GO */
 #define MODE5_PAUSE_MS         1500U  /* 模式5: 倒车入库完成后停 1.5s 再出库  */
 #define MODE6_LAUNCH_DELAY_MS  500U   /* 模式6: 按下 KEY12 后延时 0.5s 再发车 */
+#define MODE6_ALARM_MS         1000U  /* 模式6: 最后停车后的声光提示(蜂鸣器鸣1s, LED2亮) */
+#define MODE_ALERT_ON_MS        250U  /* 停车过程声光提示: 单次鸣响时长 */
+#define MODE_PARK_ALERT_MS     1000U  /* 停车过程声光提示: 泊入前/出库后的停顿总时长 */
 
 typedef enum
 {
@@ -231,7 +247,12 @@ void mode_set_motor_enable(uint8_t on)
 {
     s_motor_enable = (uint8_t)(on ? 1U : 0U);
     if (s_motor_enable)
+    {
         IMU_AHRS_TurnAngle_Reset();   /* 合闸发车/恢复直行: 以当前车头为新航向基准 0° */
+        loop_reset(&g_loop_angle);    /* 同步清零角度环 PID 状态(与上电发车初始态一致),
+                                        避免停车期间残差航向把积分/上一拍误差喂满,
+                                        导致出库后直行开闸第一拍就带出满量程转向乱走 */
+    }
 }
 
 /* 停车(关闸+四轮归零+熄灭LED1), 供各模式状态机复用 */
@@ -248,21 +269,56 @@ static void mode_car_halt(void)
     }
 }
 
-/* 声光报警(第四题"目标禁停"用): 蜂鸣器 TIM5_CH2 + LED2
- * 不走定时器回调, 由模式状态机自己控时长(MODE2_ALARM_MS) */
+/* 蜂鸣器驱动方式(按实车硬件定, 不靠串口调试, 改这里 + 重编译):
+ *   1 = TIM5_CH2 输出常高电平(占空比 100%) -> 有源蜂鸣器(内部自带振荡, 通电就响)
+ *   0 = TIM5_CH2 输出 ~2.7kHz 方波(50%)    -> 无源/压电蜂鸣器
+ * 实车用的是有源蜂鸣器, 所以默认 1 */
+#define BUZZER_DRIVE_DC   1
+
 static void mode_alert(uint8_t on)
 {
     if (on)
     {
-        __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_2, 185U);
-        (void)HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_2);
+#if BUZZER_DRIVE_DC
+        __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_2, htim5.Instance->ARR + 1U);
+#else
+        __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_2, 185U);                /* 50% 方波 */
+#endif
+        if (HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_2) != HAL_OK)
+        {
+            (void)HAL_TIM_PWM_Stop(&htim5, TIM_CHANNEL_2);
+            (void)HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_2);
+        }
+
         HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
     }
     else
     {
         (void)HAL_TIM_PWM_Stop(&htim5, TIM_CHANNEL_2);
+        __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_2, 185U);
         HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
     }
+}
+
+/* 声光提示(泊入前/出库后): 停顿 hold_ms, 其中鸣响一次(蜂鸣+LED2 短亮) */
+static void mode_alert_pause(uint32_t hold_ms)
+{
+    mode_alert(1);                              /* 蜂鸣 + LED2 亮 */
+    HAL_Delay(MODE_ALERT_ON_MS);                /* 鸣响一次 */
+    mode_alert(0);                              /* 关声光 */
+    if (hold_ms > MODE_ALERT_ON_MS)
+        HAL_Delay(hold_ms - MODE_ALERT_ON_MS);  /* 补足停顿 */
+}
+
+/* 声光提示(泊入完成停稳后): LED2 点亮保持 hold_ms(保证 ≥1s), 鸣响一次 */
+static void mode_alert_parked(uint32_t hold_ms)
+{
+    mode_alert(1);                              /* 蜂鸣 + LED2 亮 */
+    HAL_Delay(MODE_ALERT_ON_MS);                /* 鸣响一次 */
+    (void)HAL_TIM_PWM_Stop(&htim5, TIM_CHANNEL_2);   /* 停蜂鸣, LED2 保持亮 */
+    if (hold_ms > MODE_ALERT_ON_MS)
+        HAL_Delay(hold_ms - MODE_ALERT_ON_MS);  /* LED2 保持点亮 */
+    mode_alert(0);                              /* 熄灯 */
 }
 
 /* ============================================================================
@@ -291,6 +347,12 @@ static uint8_t mode_k230_word_cmp(const char *seg, uint8_t n, const char *s)
 void mode_rx_k230_byte(uint8_t byte)
 {
     rx_ring_push(&s_k230_ring, byte);
+}
+
+/* 新增K230(USART2) 逐字节接收入口(ISR 上下文): 只入环, 组帧在主循环 */
+void mode_rx_k230_go_byte(uint8_t byte)
+{
+    rx_ring_push(&s_k230_go_ring, byte);
 }
 
 /* 第四题: 解析 K230 上报的库位状态行。
@@ -404,6 +466,36 @@ static void mode_k230_parse_line(const char *line)
     mode_pid_tx("K230 SLOT ");
     mode_pid_tx(line);
     mode_pid_tx("\r\n");
+}
+
+/* 新增K230(USART2) 一行指令解析: 只识别"发车指令"(GO),
+ * 收到后由 mode5 向原K230(USART3)转发 GO 启动指令。 */
+static void mode_k230_go_parse_line(const char *line)
+{
+    const char *p = line;
+    const char *w;
+
+    if (!line)
+        return;
+
+    while (*p && *p != '\0')
+    {
+        while (*p && !((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')))
+            p++;                              /* 跳过非字母 */
+        if (*p == '\0')
+            break;
+        w = p;
+        while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+               (*p >= '0' && *p <= '9'))
+            p++;                              /* 单词到下一个非字母停 */
+
+        if (mode_k230_word_cmp(w, (uint8_t)(p - w), K230_GO_KW))
+        {
+            s_k230_go2 = 1;                   /* 新增K230 发车指令 -> 模式5重启发车流程 */
+            mode_pid_tx("K230GO2 GO\r\n");
+            return;
+        }
+    }
 }
 
 #endif /* K230 串口接收解析 */
@@ -569,12 +661,13 @@ void mode_key_launch(uint8_t mode, uint8_t slot)
             mode_pid_tx("MODE4 ARM\r\n");
             break;
 
-        case KEY_SYS_MODE_5:   /* 模式5: 选目标编号 -> 只发K230, 等GO后才发车 -> 倒车入库/出库 */
+        case KEY_SYS_MODE_5:   /* 模式5: 选目标编号 -> 只发K230, 等新增K230(USART2)GO后才发车 -> 倒车入库/出库 */
             s_mode5_running   = 1;
             s_mode5_launched  = 0;
             s_mode5_done      = 0;
             s_k230_stop       = 0;
             s_k230_go         = 0;
+            s_k230_go2        = 0;
             s_mode5_launch_ms = HAL_GetTick();
             mode_k230_send_target((uint8_t)KEY_GetSysMode(), (uint8_t)KEY_GetSlot());
             mode_pid_tx("MODE5 ARM\r\n");
@@ -634,6 +727,7 @@ void mode_sys_changed(uint8_t mode)
 
     s_k230_stop = 0;
     s_k230_go   = 0;
+    s_k230_go2  = 0;
 
     /* 切换时有车在动则先安全停车, 避免松手急停/压线 */
     if (s_motor_enable)
@@ -675,7 +769,7 @@ static void mode0_step(void)
             s_mode0_launched = 1;
             mode_set_motor_enable(1);
             HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-            Mixer_SetBaseSpeed(STRAIGHT_BASE);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
             mode_pid_tx("MODE0 RUN\r\n");
         }
         return;
@@ -692,15 +786,19 @@ static void mode0_step(void)
         mode_car_halt();            /* 停车 */
         mode_pid_tx("MODE0 PARK\r\n");
 
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
+
         mode_set_motor_enable(1);
         parking_reverse_enter();    /* 倒车入库(阻塞: 独立旋转+倒车) */
         mode_car_halt();
 
-        HAL_Delay(MODE0_PAUSE_MS);  /* 入库后停 5s */
+        mode_alert_parked(MODE0_PAUSE_MS);  /* 停稳后: 指示灯亮(含原5s停顿) + 鸣响一次 */
 
         mode_set_motor_enable(1);
         parking_reverse_exit();     /* 倒车区出库(阻塞) */
         mode_car_halt();
+
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 出库后: 停顿1s + 鸣响一次 */
 
         s_mode0_done    = 1;
         s_mode0_running = 0;
@@ -724,7 +822,7 @@ static void mode1_step(void)
             s_mode1_launched = 1;
             mode_set_motor_enable(1);
             HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-            Mixer_SetBaseSpeed(STRAIGHT_BASE);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
             mode_pid_tx("MODE1 RUN\r\n");
         }
         return;
@@ -741,15 +839,19 @@ static void mode1_step(void)
         mode_car_halt();            /* 停车 */
         mode_pid_tx("MODE1 PARK\r\n");
 
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
+
         mode_set_motor_enable(1);
         parking_side_enter();       /* 侧方入库(阻塞) */
         mode_car_halt();
 
-        HAL_Delay(MODE1_PAUSE_MS);  /* 入库后停 1.5s */
+        mode_alert_parked(MODE1_PAUSE_MS);  /* 停稳后: 指示灯亮(含原停1.5s) + 鸣响一次 */
 
         mode_set_motor_enable(1);
         parking_side_exit();        /* 侧方区出库(阻塞) */
         mode_car_halt();
+
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 出库后: 停顿1s + 鸣响一次 */
 
         s_mode1_done    = 1;
         s_mode1_running = 0;
@@ -796,7 +898,7 @@ static void mode2_start_drive(void)
     parking_set_drive_dir(1);
     mode_set_motor_enable(1);
     HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-    Mixer_SetBaseSpeed(STRAIGHT_BASE);
+    Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
     s_mode2_run_ms = HAL_GetTick();
     s_mode2_state  = MODE2_ST_DRIVE;
     mode_pid_tx("MODE2 RUN\r\n");
@@ -929,12 +1031,16 @@ static void mode2_step(void)
 
         case MODE2_ST_PARK:
             /* 位置 A~C = 倒车库 -> 倒车入库;  D~F = 侧方库 -> 侧方入库 */
+            mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
+
             mode_set_motor_enable(1);
             if (s_mode2_final <= 2U)
                 parking_reverse_enter();
             else
                 parking_side_enter();
             mode_car_halt();
+
+            mode_alert_parked(MODE_PARK_ALERT_MS);  /* 停稳后: 指示灯亮1s + 鸣响一次 */
 
             s_mode2_done    = 1;
             s_mode2_running = 0;
@@ -967,7 +1073,7 @@ static void mode3_step(void)
             s_mode3_phase    = MODE3_PHASE_DRIVE1;
             mode_set_motor_enable(1);
             HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-            Mixer_SetBaseSpeed(STRAIGHT_BASE);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
             mode_pid_tx("MODE3 RUN1\r\n");
         }
         return;
@@ -985,16 +1091,20 @@ static void mode3_step(void)
             mode_car_halt();            /* 第一次停车 */
             mode_pid_tx("MODE3 PARK1\r\n");
 
+            mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
+
             mode_set_motor_enable(1);
             parking_reverse_enter();    /* 第一次: 倒车入库 */
             mode_car_halt();
 
-            HAL_Delay(MODE3_PAUSE_MS);  /* 停 1.5s */
+            mode_alert_parked(MODE3_PAUSE_MS);  /* 停稳后: 指示灯亮(含原停放1.5s) + 鸣响一次 */
 
             mode_set_motor_enable(1);
             parking_reverse_exit();     /* 倒车区出库 */
             parking_set_drive_dir(1);
             mode_car_halt();
+
+            mode_alert_pause(MODE_PARK_ALERT_MS);  /* 出库后: 停顿1s + 鸣响一次 */
 
             mode_k230_send_go();        /* 出库完成: 通知 K230 开始检测, 然后前行 */
 
@@ -1005,7 +1115,7 @@ static void mode3_step(void)
 #endif
             mode_set_motor_enable(1);
             HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-            Mixer_SetBaseSpeed(STRAIGHT_BASE);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
             mode_pid_tx("MODE3 RUN2\r\n");
         }
         return;
@@ -1022,15 +1132,19 @@ static void mode3_step(void)
         mode_car_halt();            /* 第二次停车 */
         mode_pid_tx("MODE3 PARK2\r\n");
 
-        mode_set_motor_enable(1);
-        parking_side_enter();       /* 第二次: 侧方入库 */
-        mode_car_halt();
-
-        HAL_Delay(MODE3_PAUSE_MS);  /* 停 1.5s */
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
 
         mode_set_motor_enable(1);
-        parking_side_exit();        /* 侧方区出库 */
+        parking_mode3_side_enter(); /* 第二次: 侧方入库(倒车时间加长) */
         mode_car_halt();
+
+        mode_alert_parked(MODE3_PAUSE_MS);  /* 停稳后: 指示灯亮(含原停放1.5s) + 鸣响一次 */
+
+        mode_set_motor_enable(1);
+        parking_mode3_side_exit();  /* 侧方区出库(与入库镜像) */
+        mode_car_halt();
+
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 出库后: 停顿1s + 鸣响一次 */
 
         s_mode3_done    = 1;
         s_mode3_running = 0;
@@ -1053,7 +1167,7 @@ static void mode4_step(void)
             g_target_yaw = 0;
             s_mode4_launched = 1;
             mode_set_motor_enable(1);
-            parking_reverse_exit();      /* 先执行倒车区出库 */
+            parking_mode4_exit();        /* 先执行倒车区出库(倒2s→逆60°→进0.6s→逆30°) */
             parking_set_drive_dir(1);
 #if !K230_SERIAL_COMM
             s_mode4_exit_ms  = HAL_GetTick();
@@ -1061,12 +1175,14 @@ static void mode4_step(void)
             mode_car_halt();
             mode_pid_tx("MODE4 EXIT\r\n");
 
+            mode_alert_pause(MODE_PARK_ALERT_MS);  /* 出库后: 停顿1s + 鸣响一次 */
+
             mode_k230_send_go();         /* 出库完成: 通知 K230 开始检测, 然后前行 */
 
             /* 出库后直行, 等 K230 停车指令 */
             mode_set_motor_enable(1);
             HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-            Mixer_SetBaseSpeed(STRAIGHT_BASE);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
             mode_pid_tx("MODE4 RUN\r\n");
         }
         return;
@@ -1083,9 +1199,13 @@ static void mode4_step(void)
         mode_car_halt();            /* 停车 */
         mode_pid_tx("MODE4 PARK\r\n");
 
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
+
         mode_set_motor_enable(1);
         parking_side_enter();       /* 侧方停车 */
         mode_car_halt();
+
+        mode_alert_parked(MODE_PARK_ALERT_MS);  /* 停稳后: 指示灯亮1s + 鸣响一次 */
 
         s_mode4_done    = 1;
         s_mode4_running = 0;
@@ -1102,15 +1222,16 @@ static void mode5_step(void)
     if (!s_mode5_launched)
     {
 #if K230_SERIAL_COMM
-        /* 正式通信: 未收到 K230 GO 就一直静止等待 */
-        if (!s_k230_go)
+        /* 正式通信: 新增K230(USART2)回传发车指令前一直静止等待 */
+        if (!s_k230_go2)
             return;
-        s_k230_go = 0;
+        s_k230_go2 = 0;
+        mode_k230_send_go();   /* 收到发车指令 -> 给原K230(USART3)发送启动指令 */
 #else
-        /* 模拟: KEY12 按下后延时 K230_SIM_GO_MS 视为收到 GO */
+        /* 模拟: KEY12 按下后延时 K230_SIM_GO_MS 视为收到新增K230的发车指令 */
         uint32_t now = HAL_GetTick();
         if ((now - s_mode5_launch_ms) >= K230_SIM_GO_MS)
-            s_k230_go = 1;
+            s_k230_go2 = 1;
         else
             return;
 #endif
@@ -1122,7 +1243,7 @@ static void mode5_step(void)
 #endif
         mode_set_motor_enable(1);
         HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
-        Mixer_SetBaseSpeed(STRAIGHT_BASE);
+        Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
         mode_pid_tx("MODE5 RUN\r\n");
         return;
     }
@@ -1138,15 +1259,19 @@ static void mode5_step(void)
         mode_car_halt();            /* 停车 */
         mode_pid_tx("MODE5 PARK\r\n");
 
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
+
         mode_set_motor_enable(1);
         parking_reverse_enter();    /* 倒车入库 */
         mode_car_halt();
 
-        HAL_Delay(MODE5_PAUSE_MS);  /* 停 1.5s */
+        mode_alert_parked(MODE5_PAUSE_MS);  /* 停稳后: 指示灯亮(含原停1.5s) + 鸣响一次 */
 
         mode_set_motor_enable(1);
         parking_reverse_exit();     /* 倒车区出库 */
         mode_car_halt();
+
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 出库后: 停顿1s + 鸣响一次 */
 
         s_mode5_done    = 1;
         s_mode5_running = 0;
@@ -1184,7 +1309,11 @@ static void mode6_step(void)
     if (s_k230_stop)
     {
         s_k230_stop = 0;
-        mode_car_halt();            /* 停车后结束 */
+        mode_car_halt();            /* 停车 */
+        mode_alert(1);              /* 声光提示: 蜂鸣器鸣 + LED2 亮 */
+        HAL_Delay(MODE6_ALARM_MS);  /* 蜂鸣 1s(阻塞, 与模式0/3 停车等待同风格) */
+        /* LED2 保持常亮作为"完成"指示; 蜂鸣器只鸣 1s */
+        (void)HAL_TIM_PWM_Stop(&htim5, TIM_CHANNEL_2);
         s_mode6_done    = 1;
         s_mode6_running = 0;
         mode_pid_tx("MODE6 DONE\r\n");
@@ -1204,9 +1333,13 @@ void mode_init(mode_motor_write_fn motor_write,
     s_drv_k230_tx = k230_tx;
 
 #if K230_SERIAL_COMM
-    /* K230 接收: 建环 + 组帧器(中断只入环) */
+    /* 原K230(USART3) 接收: 建环 + 组帧器(中断只入环) */
     rx_ring_init(&s_k230_ring, s_k230_ring_buf, (uint16_t)sizeof(s_k230_ring_buf));
     line_rx_init(&s_k230_rx, &s_k230_ring, s_k230_line, (uint16_t)sizeof(s_k230_line));
+
+    /* 新增K230(USART2) 接收: 建环 + 组帧器(中断只入环) */
+    rx_ring_init(&s_k230_go_ring, s_k230_go_buf, (uint16_t)sizeof(s_k230_go_buf));
+    line_rx_init(&s_k230_go_rx, &s_k230_go_ring, s_k230_go_line, (uint16_t)sizeof(s_k230_go_line));
 #endif
 }
 
@@ -1222,6 +1355,17 @@ void mode_periodic(void)
         while ((n < 4U) && line_rx_poll(&s_k230_rx, 64U, &line))
         {
             mode_k230_parse_line(line);
+            n++;
+        }
+    }
+    /* 新增K230(USART2): 只回传发车指令, 单独解析 */
+    {
+        char   *line;
+        uint8_t n = 0;
+
+        while ((n < 4U) && line_rx_poll(&s_k230_go_rx, 64U, &line))
+        {
+            mode_k230_go_parse_line(line);
             n++;
         }
     }

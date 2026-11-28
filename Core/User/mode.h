@@ -10,7 +10,7 @@
  * 集中管理模式0~6 的全部业务逻辑：
  *   - 各模式状态机(选目标编号 / KEY11 确认 / 延时0.5s发车 / 等K230发车 / 直行 /
  *     K230 停车指令 / 入库·出库原语调度)
- *   - K230 视觉串口(USART2)指令解析: 发车 GO / 停车 STOP + 库位信息收集(模式6 OLED 打印)
+ *   - K230 视觉串口指令解析: 原K230(USART3) 停车 STOP / 库位信息 + 新增K230(USART2) 发车 GO
  *   - KEY12 发车动作分发、KEY7 模式切换后的状态清理与环表重建
  *   - 按键功能: 7=总控模式选择 1~6=目标编号1~6 8~10=无功能 11=确认数据 12=发车
  *
@@ -21,8 +21,9 @@
  *   - 角度环目标航向 g_target_yaw 为全局共享变量(本文件 extern 声明, 定义在 main.c)
  */
 
-/* 直行基础油门 0~999(≈35% 占空比): 各模式发车/恢复直行共用, main.c 主循环也用它 */
-#define STRAIGHT_BASE  350U
+/* 直行基础油门 0~999(≈35% 占空比) */
+#define STRAIGHT_BASE      350U  /* 模式6(信息获取): 保持原样 */
+#define STRAIGHT_BASE_LOW  250U  /* 模式0~5 直行: 调低一档 */
 
 /* K230 视觉串口通信开关:
  *   1 = 正式通信: 启用 USART2 中断接收 + 行解析 + 库位信息下发(main.c 同开关)
@@ -45,8 +46,11 @@ void mode_init(mode_motor_write_fn motor_write,
 /* 主循环节拍: 依次运行模式0~6 状态机 + K230 指令行解析 */
 void mode_periodic(void);
 
-/* K230 串口逐字节接收入口(在 USART2 接收完成中断回调中调用) */
+/* K230 串口逐字节接收入口(ISR 上下文):
+ *   原K230(USART3): 停车 STOP / 库位信息 ------> mode_rx_k230_byte
+ *   新增K230(USART2): 发车 GO(模式5) ----------> mode_rx_k230_go_byte */
 void mode_rx_k230_byte(uint8_t byte);
+void mode_rx_k230_go_byte(uint8_t byte);
 
 /* 按键回调(绑定给 key.c): KEY7 按下切换模式 / KEY12 按下按当前模式发起车流程 */
 void mode_sys_changed(uint8_t mode);

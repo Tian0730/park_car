@@ -25,7 +25,7 @@
  *  可调参数
  * ================================================================== */
 #define PARK_DRIVE_PWM     380U    /* 前/后退幅度 0~999 */
-#define PARK_SPIN_MAX      600U    /* 旋转幅度(全程固定, ≈50%占空比) */
+#define PARK_SPIN_MAX      650U    /* 旋转幅度(全程固定, ≈50%占空比) */
 #define PARK_SPIN_DEAD     3.0f    /* 到位死区(度) */
 #define PARK_SPIN_TIMEOUT 8000U    /* 旋转超时(ms)，防打滑/方向反时无限转 */
 
@@ -300,30 +300,56 @@ void parking_drive_back(uint32_t ms)
 void parking_reverse_enter(void)
 {
     parking_spin_ccw(30.0f);    /* 原地逆时针转 30° */
-    parking_drive_back(650U);   /* 后退 0.5s */
+    parking_drive_back(600U);    /* 后退 0.6s */
     parking_spin_ccw(60.0f);    /* 原地逆时针再转 60° */
-    parking_drive_back(800U);   /* 后退 0.5s */
+    parking_drive_back(1000U);   /* 后退 1.0s */
 }
 
 void parking_reverse_exit(void)
 {
     /* 入库的完全反向镜像：先走出入库最后一步(前进等时)，再顺时针逐一转回 */
-    parking_drive_fwd(800U);    /* 前进 0.8s (入库末段倒车的反向) */
+    parking_drive_fwd(1000U);    /* 前进 1.0s (入库末段倒车的反向) */
     parking_spin_cw(60.0f);     /* 原地顺时针转 60° (镜像入库第3步) */
-    parking_drive_fwd(650U);    /* 前进 0.65s (入库第2步倒车的反向) */
+    parking_drive_fwd(500U);     /* 前进 0.5s (入库第2步倒车的反向) */
     parking_spin_cw(30.0f);     /* 原地顺时针转 30° (镜像入库第1步) */
+}
+
+void parking_mode4_exit(void)
+{
+    /* 模式4专属出库(车头朝里入位): 先倒车出位, 逆时针转正车身,
+     * 前行走位, 再逆时针转过最后一个弯道 */
+    parking_drive_back(1450U);   /* 倒车 1.45s 退出库位 */
+    parking_spin_ccw(60.0f);    /* 原地逆时针转 60° */
+    parking_drive_fwd(600U);     /* 前进 0.6s */
+    parking_spin_ccw(30.0f);    /* 原地逆时针再转 30° */
 }
 
 void parking_side_enter(void)
 {
-    parking_spin_ccw(45.0f);
-    parking_drive_back(1500U);
-    parking_spin_cw(45.0f);
+    parking_spin_ccw(37.0f);
+    parking_drive_back(1600U);
+    parking_spin_cw(37.0f);
 }
 
 void parking_side_exit(void)
 {
-    parking_spin_ccw(45.0f);
-    parking_drive_fwd(1500U);
-    parking_spin_cw(45.0f);
+    parking_spin_ccw(37.0f);
+    parking_drive_fwd(1600U);
+    parking_spin_cw(37.0f);
+}
+
+void parking_mode3_side_enter(void)
+{
+    /* 模式3专属侧方停车: 倒车时间比通用版加长 0.2s */
+    parking_spin_ccw(37.0f);
+    parking_drive_back(1800U);
+    parking_spin_cw(37.0f);
+}
+
+void parking_mode3_side_exit(void)
+{
+    /* 与 mode3_side_enter 严格镜像, 保证能原路退出库位 */
+    parking_spin_ccw(37.0f);
+    parking_drive_fwd(1800U);
+    parking_spin_cw(37.0f);
 }

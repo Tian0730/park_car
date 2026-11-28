@@ -85,7 +85,8 @@ static volatile uint32_t s_rx_err_pid, s_rx_err_k230;
  * 正式通信(K230_SERIAL_COMM=1): 中断接收启用, 逐字节送入 mode.c 解析。
  * 模拟模式(0): 不收发串口, 由 mode.c 延时模拟指令。 */
 #if K230_SERIAL_COMM
-static uint8_t   s_k230_rx_byte = 0;
+static uint8_t   s_k230_rx_byte = 0;     /* 原K230(USART3): 停车STOP/库位信息 */
+static uint8_t   s_k230_go_rx_byte = 0;  /* 新增K230(USART2): 发车GO */
 #endif
 
 /* ---- 速度环目标 (mm/s)，上位机可用 pid_comms 指令或直接改这里 ---- */
@@ -806,7 +807,8 @@ static void app_control_init(void)
     (void)s_pid_rx_byte;   /* 保留声明避免未使用告警 */
     (void)app_pid_rx_byte; /* 保留函数避免未使用告警 */
 #if K230_SERIAL_COMM
-    (void)HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1U); /* 正式开始收 K230 指令 */
+    (void)HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1U);   /* 原K230(USART3): 收STOP/库位信息 */
+    (void)HAL_UART_Receive_IT(&huart2, &s_k230_go_rx_byte, 1U); /* 新增K230(USART2): 收发车GO */
 #endif
 }
 
@@ -922,8 +924,8 @@ int main(void)
   MX_TIM9_Init();
   MX_TIM10_Init();
   MX_TIM12_Init();
-  /* MX_USART2_UART_Init(); */  /* USART2 已关闭: K230 通信改用 USART3 */
-  MX_USART3_UART_Init();          /* USART3 = K230 视觉串口(9600, 8N1) */
+  MX_USART2_UART_Init();          /* USART2 = 新增K230(发车GO, 9600/8N1/PA2/PA3) */
+  MX_USART3_UART_Init();          /* USART3 = 原K230 视觉串口(9600, 8N1) */
   /* USER CODE BEGIN 2 */
   app_drive_straight(); /* 上电初始化(模式1~6共用直行外设) */
   parking_init(app_parking_pause, app_parking_motor); /* 停车动作绑定驱动回调 */
@@ -1015,10 +1017,15 @@ void SystemClock_Config(void)
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
 #if K230_SERIAL_COMM
-    if (huart->Instance == USART3)   /* K230 视觉串口 */
+    if (huart->Instance == USART3)   /* 原K230 视觉串口: STOP/库位信息 */
     {
         mode_rx_k230_byte(s_k230_rx_byte);                       /* mode.c 也只入环 */
         (void)HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1U);
+    }
+    else if (huart->Instance == USART2)   /* 新增K230: 发车GO */
+    {
+        mode_rx_k230_go_byte(s_k230_go_rx_byte);                 /* mode.c 也只入环 */
+        (void)HAL_UART_Receive_IT(&huart2, &s_k230_go_rx_byte, 1U);
     }
 #endif
 }
@@ -1031,11 +1038,17 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
 #if K230_SERIAL_COMM
-    if (huart->Instance == USART3)   /* K230 视觉串口 */
+    if (huart->Instance == USART3)   /* 原K230 视觉串口 */
     {
         s_rx_err_k230++;
         huart->ErrorCode = HAL_UART_ERROR_NONE;
         (void)HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1U);
+    }
+    else if (huart->Instance == USART2)   /* 新增K230: 发车GO */
+    {
+        s_rx_err_k230++;
+        huart->ErrorCode = HAL_UART_ERROR_NONE;
+        (void)HAL_UART_Receive_IT(&huart2, &s_k230_go_rx_byte, 1U);
     }
 #endif
 }

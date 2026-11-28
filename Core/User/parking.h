@@ -35,7 +35,10 @@ void parking_drive_back(uint32_t ms);  /* 后退 ms 毫秒 */
 /* ---- 组合动作(依次调用上面原语) ---- */
 void parking_reverse_enter(void);     /* 倒车入库: 转30°→倒0.65s→转60°→倒0.8s */
 void parking_reverse_exit(void);      /* 倒车区出库: 入库镜像, 进0.8s→转60°→进0.65s→转30° */
-void parking_side_enter(void);        /* 侧方停车: 逆时针45°, 后退1.4s, 顺时针45° */
-void parking_side_exit(void);         /* 侧方区出库: 逆时针45°, 前进1s, 顺时针45° */
+void parking_mode4_exit(void);        /* 模式4出库: 倒2s→逆时针转60°→进0.6s→逆时针再转30° */
+void parking_side_enter(void);        /* 侧方停车: 逆时针37°, 后退1.8s, 顺时针37° */
+void parking_side_exit(void);         /* 侧方区出库: 逆时针37°, 前进1.8s, 顺时针37° */
+void parking_mode3_side_enter(void);  /* 模式3专属侧方停车: 倒车时间加长 */
+void parking_mode3_side_exit(void);   /* 模式3专属侧方出库: 前进时间与入库镜像配套 */
 
 #endif /* PARKING_H */
