@@ -302,13 +302,13 @@ void parking_reverse_enter(void)
     parking_spin_ccw(30.0f);    /* 原地逆时针转 30° */
     parking_drive_back(600U);    /* 后退 0.6s */
     parking_spin_ccw(60.0f);    /* 原地逆时针再转 60° */
-    parking_drive_back(1000U);   /* 后退 1.0s */
+    parking_drive_back(1200U);   /* 后退 1.2s */
 }
 
 void parking_reverse_exit(void)
 {
     /* 入库的完全反向镜像：先走出入库最后一步(前进等时)，再顺时针逐一转回 */
-    parking_drive_fwd(1000U);    /* 前进 1.0s (入库末段倒车的反向) */
+    parking_drive_fwd(1200U);    /* 前进 1.2s (入库末段倒车的反向) */
     parking_spin_cw(60.0f);     /* 原地顺时针转 60° (镜像入库第3步) */
     parking_drive_fwd(400U);     /* 前进 0.4s (入库第2步倒车的反向) */
     parking_spin_cw(33.0f);     /* 原地顺时针转 33° (镜像入库第1步) */
@@ -327,14 +327,14 @@ void parking_mode4_exit(void)
 void parking_side_enter(void)
 {
     parking_spin_ccw(37.0f);
-    parking_drive_back(1600U);
+    parking_drive_back(1700U);
     parking_spin_cw(37.0f);
 }
 
 void parking_side_exit(void)
 {
     parking_spin_ccw(37.0f);
-    parking_drive_fwd(1600U);
+    parking_drive_fwd(1700U);
     parking_spin_cw(37.0f);
 }
 
@@ -342,7 +342,7 @@ void parking_mode3_side_enter(void)
 {
     /* 模式3专属侧方停车: 倒车时间比通用版加长 0.2s */
     parking_spin_ccw(37.0f);
-    parking_drive_back(1800U);
+    parking_drive_back(1900U);
     parking_spin_cw(37.0f);
 }
 
@@ -350,6 +350,6 @@ void parking_mode3_side_exit(void)
 {
     /* 与 mode3_side_enter 严格镜像, 保证能原路退出库位 */
     parking_spin_ccw(37.0f);
-    parking_drive_fwd(1800U);
+    parking_drive_fwd(1900U);
     parking_spin_cw(37.0f);
 }

@@ -99,7 +99,7 @@ static uint8_t s_k230_slot_len = 0;
 #define MODE0_LAUNCH_DELAY_MS  500U   /* 模式0: 按下 KEY12 后延时 0.5s 再发车 */
 #define MODE0_PAUSE_MS         5000U  /* 模式0: 倒车入库完成后停 5s 再出库    */
 #define MODE1_LAUNCH_DELAY_MS  500U   /* 模式1: 按下 KEY12 后延时 0.5s 再发车 */
-#define MODE1_PAUSE_MS         1500U  /* 模式1: 侧方入库完成后停 1.5s 再出库  */
+#define MODE1_PAUSE_MS         5000U  /* 模式1: 侧方入库完成后停 5s 再出库  */
 #define MODE2_LAUNCH_DELAY_MS  500U   /* 模式2: 按下 KEY12 后延时 0.5s 再发车 */
 #define MODE2_DRIVE1_MS        4500U  /* 模式2: 首段直行 4.5s (K230 采集库位信息) */
 #define MODE2_HOLD_MS          1000U  /* 模式2: 随行后停 1s (K230 下发库位信息并停止工作) */
@@ -108,8 +108,8 @@ static uint8_t s_k230_slot_len = 0;
 #define MODE3_LAUNCH_DELAY_MS  500U   /* 模式3: 按下 KEY12 后延时 0.5s 再发车 */
 #define MODE3_PAUSE_MS         1500U  /* 模式3: 每次入库完成后停 1.5s 再出库  */
 #define MODE4_LAUNCH_DELAY_MS  500U   /* 模式4: 按下 KEY12 后延时 0.5s 再发车 */
-#define MODE5_LAUNCH_DELAY_MS  500U   /* 模式5: 按下 KEY12 后不发车等 K230 GO */
-#define MODE5_PAUSE_MS         1500U  /* 模式5: 倒车入库完成后停 1.5s 再出库  */
+#define MODE5_LAUNCH_DELAY_MS  7000U  /* 模式5: 按下 KEY12 后延时 7s 再发车(新逻辑, 不再等K230) */
+#define MODE5_PAUSE_MS         1500U  /* 模式5(新): 入库逻辑同模式0, 停稳停顿用 MODE0_PAUSE_MS, 本宏仅供旧逻辑留档 */
 #define MODE6_LAUNCH_DELAY_MS  500U   /* 模式6: 按下 KEY12 后延时 0.5s 再发车 */
 #define MODE6_ALARM_MS         1000U  /* 模式6: 最后停车后的声光提示(蜂鸣器鸣1s, LED2亮) */
 #define MODE_ALERT_ON_MS        250U  /* 停车过程声光提示: 单次鸣响时长 */
@@ -824,7 +824,7 @@ static void mode1_step(void)
         parking_side_enter();       /* 侧方入库(阻塞) */
         mode_car_halt();
 
-        mode_alert_parked(MODE1_PAUSE_MS);  /* 停稳后: 指示灯亮(含原停1.5s) + 鸣响一次 */
+        mode_alert_parked(MODE1_PAUSE_MS);  /* 停稳后: 指示灯亮(含原停5s) + 鸣响一次 */
 
         mode_set_motor_enable(1);
         parking_side_exit();        /* 侧方区出库(阻塞) */
@@ -1136,9 +1136,14 @@ static void mode4_step(void)
     }
 }
 
-/* ---- 模式5: 选目标编号 -> KEY12只发信息 -> 等K230 GO -> 直行 -> 停 -> 倒车入库 -> 停1.5s -> 倒车区出库 ---- */
+/* ============================================================================
+ * 模式5(新逻辑): 选目标编号 -> KEY12只发信息 -> 延时7s发车 -> 直行
+ *                    -> 收STOP停 -> 倒车入库 -> 停MODE0_PAUSE_MS -> 倒车区出库
+ * 注: 原"等新增K230发回GO后发车"逻辑已按需求注释留档, 见下方 #if 0 段。
+ * ========================================================================== */
 static void mode5_step(void)
 {
+#if 0  /* ---- 旧逻辑留档: 按下KEY12后等新增K230(USART2)发车指令GO, 收到后给原K230发启动指令再发车 ---- */
     if (!s_mode5_running)
         return;
 
@@ -1200,6 +1205,59 @@ static void mode5_step(void)
         s_mode5_running = 0;
         mode_pid_tx("MODE5 DONE\r\n");
     }
+#else  /* ---- 新逻辑: 延时7s发车, 流程与模式0倒车入库一致 ---- */
+    uint32_t now = HAL_GetTick();
+
+    if (!s_mode5_running)
+        return;
+
+    if (!s_mode5_launched)
+    {
+        if ((now - s_mode5_launch_ms) >= MODE5_LAUNCH_DELAY_MS)  /* 延时7s自动发车 */
+        {
+            mode_k230_send_go();        /* 发车同时给原K230发启动指令GO(格式与旧逻辑一致) */
+            g_target_yaw = 0;
+            parking_set_drive_dir(1);
+            s_mode5_launched = 1;
+            mode_set_motor_enable(1);
+            HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_SET);
+            Mixer_SetBaseSpeed(STRAIGHT_BASE_LOW);
+            mode_pid_tx("MODE5 RUN\r\n");
+        }
+        return;
+    }
+
+#if !K230_SERIAL_COMM
+    if ((now - s_mode5_launch_ms) >=
+        (MODE5_LAUNCH_DELAY_MS + K230_SIM_STOP_MS))
+        s_k230_stop = 1;
+#endif
+
+    if (s_k230_stop)
+    {
+        s_k230_stop = 0;
+        mode_car_halt();            /* 停车 */
+        mode_pid_tx("MODE5 PARK\r\n");
+
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 泊入前: 停顿1s + 鸣响一次 */
+
+        mode_set_motor_enable(1);
+        parking_reverse_enter();    /* 倒车入库(同模式0) */
+        mode_car_halt();
+
+        mode_alert_parked(MODE0_PAUSE_MS);  /* 停稳后: 指示灯亮(同模式0, 停顿5s) + 鸣响一次 */
+
+        mode_set_motor_enable(1);
+        parking_reverse_exit();     /* 倒车区出库(同模式0) */
+        mode_car_halt();
+
+        mode_alert_pause(MODE_PARK_ALERT_MS);  /* 出库后: 停顿1s + 鸣响一次 */
+
+        s_mode5_done    = 1;
+        s_mode5_running = 0;
+        mode_pid_tx("MODE5 DONE\r\n");
+    }
+#endif /* 模式5 新旧逻辑切换 */
 }
 
 /* ---- 模式6: KEY12延时0.5s发车 -> 保持直行 -> 收STOP停 -> 结束(OLED打印识别数字) ---- */
